@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	FormatVersion = 2
+	FormatVersion = 1
 
 	OpUpsertItem uint8 = 1
 	OpDeleteItem uint8 = 2
