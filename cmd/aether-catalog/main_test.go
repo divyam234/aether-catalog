@@ -21,8 +21,8 @@ func TestCompactCatalogFilePreservesVectorsAndDropsDeletes(t *testing.T) {
 		Bootstrap: &format.BootstrapState{
 			MovieCursor: 100000,
 			TVCursor:    30000,
-			MaxMovies:   100000,
-			MaxTV:       30000,
+			TotalMovies: 100000,
+			TotalTV:     30000,
 			Complete:    true,
 		},
 	}

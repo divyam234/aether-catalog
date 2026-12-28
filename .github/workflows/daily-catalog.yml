@@ -10,26 +10,14 @@ on:
         description: "Sync mode (auto, bootstrap, delta, compact)"
         required: false
         default: "auto"
-      max_movies:
-        description: "Target movies for bootstrap (99.9% watchable tier = 100000)"
-        required: false
-        default: "100000"
-      max_tv:
-        description: "Target TV shows for bootstrap (99.9% watchable tier = 30000)"
-        required: false
-        default: "30000"
-      chunk_movies:
-        description: "Movies scanned per bootstrap run (0 = all remaining)"
-        required: false
-        default: "10000"
-      chunk_tv:
-        description: "TV shows scanned per bootstrap run (0 = all remaining)"
-        required: false
-        default: "3000"
       min_votes:
         description: "Minimum TMDB vote_count"
         required: false
         default: "5"
+      max_duration:
+        description: "Graceful run time budget before flushing progress (e.g. 165m)"
+        required: false
+        default: "165m"
 
 permissions:
   contents: write
@@ -114,19 +102,13 @@ jobs:
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
         run: |
           MODE="${{ github.event.inputs.mode || 'auto' }}"
-          MAX_MOVIES="${{ github.event.inputs.max_movies || '100000' }}"
-          MAX_TV="${{ github.event.inputs.max_tv || '30000' }}"
-          CHUNK_MOVIES="${{ github.event.inputs.chunk_movies || '10000' }}"
-          CHUNK_TV="${{ github.event.inputs.chunk_tv || '3000' }}"
           MIN_VOTES="${{ github.event.inputs.min_votes || '5' }}"
+          MAX_DURATION="${{ github.event.inputs.max_duration || '165m' }}"
           go run ./cmd/aether-catalog sync \
             --out ./out \
             --mode "$MODE" \
-            --max-movies "$MAX_MOVIES" \
-            --max-tv "$MAX_TV" \
-            --chunk-movies "$CHUNK_MOVIES" \
-            --chunk-tv "$CHUNK_TV" \
             --min-votes "$MIN_VOTES" \
+            --max-duration "$MAX_DURATION" \
             --require-overview-poster=true \
             --workers 20
           go run ./cmd/aether-catalog verify --out ./out

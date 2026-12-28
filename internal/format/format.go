@@ -40,12 +40,12 @@ type Index struct {
 	Bootstrap  *BootstrapState `json:"bootstrap,omitempty"`
 }
 
-// BootstrapState tracks resumable chunked bootstrap progress across CI runs.
+// BootstrapState tracks time-bounded resumable bootstrap progress across CI runs.
 type BootstrapState struct {
 	MovieCursor int  `json:"movie_cursor"`
 	TVCursor    int  `json:"tv_cursor"`
-	MaxMovies   int  `json:"max_movies"`
-	MaxTV       int  `json:"max_tv"`
+	TotalMovies int  `json:"total_movies,omitempty"`
+	TotalTV     int  `json:"total_tv,omitempty"`
 	Complete    bool `json:"complete"`
 }
 
