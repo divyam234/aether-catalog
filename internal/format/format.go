@@ -96,6 +96,7 @@ type CatalogItem struct {
 	Rating        float64           `json:"rating,omitempty"`
 	Votes         int32             `json:"votes,omitempty"`
 	ContentRating string            `json:"content_rating,omitempty"`
+	Raw           json.RawMessage   `json:"raw,omitempty"`
 }
 
 // DeleteItem is the JSON metadata payload for OpDeleteItem.

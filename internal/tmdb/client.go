@@ -2,6 +2,7 @@ package tmdb
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -83,9 +84,9 @@ func (c *Client) applyAuth(req *http.Request) {
 	req.URL.RawQuery = q.Encode()
 }
 
-func (c *Client) doJSON(ctx context.Context, path string, query url.Values, out any) error {
+func (c *Client) doRawJSON(ctx context.Context, path string, query url.Values) ([]byte, error) {
 	if c.APIKey == "" {
-		return fmt.Errorf("TMDB_API_KEY is required")
+		return nil, fmt.Errorf("TMDB_API_KEY is required")
 	}
 	u := c.BaseURL + path
 	if len(query) > 0 {
@@ -95,11 +96,11 @@ func (c *Client) doJSON(ctx context.Context, path string, query url.Values, out 
 	var lastErr error
 	for attempt := 0; attempt < 4; attempt++ {
 		if err := c.waitRateLimit(ctx); err != nil {
-			return err
+			return nil, err
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		c.applyAuth(req)
 		req.Header.Set("Accept", "application/json")
@@ -131,14 +132,33 @@ func (c *Client) doJSON(ctx context.Context, path string, query url.Values, out 
 			continue
 		}
 		if resp.StatusCode == http.StatusNotFound {
-			return ErrNotFound
+			return nil, ErrNotFound
 		}
 		if resp.StatusCode != http.StatusOK {
-			return fmt.Errorf("tmdb status %d on %s: %s", resp.StatusCode, path, string(body))
+			return nil, fmt.Errorf("tmdb status %d on %s: %s", resp.StatusCode, path, string(body))
 		}
-		return json.Unmarshal(body, out)
+		return body, nil
 	}
-	return lastErr
+	return nil, lastErr
+}
+
+func (c *Client) doJSON(ctx context.Context, path string, query url.Values, out any) error {
+	body, err := c.doRawJSON(ctx, path, query)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(body, out)
+}
+
+func compactRawJSON(body []byte) json.RawMessage {
+	if len(body) == 0 {
+		return nil
+	}
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, body); err != nil {
+		return append(json.RawMessage(nil), body...)
+	}
+	return json.RawMessage(buf.Bytes())
 }
 
 var ErrNotFound = fmt.Errorf("tmdb item not found")
@@ -302,9 +322,21 @@ func (c *Client) fetchMovie(ctx context.Context, id int) (format.CatalogItem, er
 				Job  string `json:"job"`
 			} `json:"crew"`
 		} `json:"credits"`
+		ReleaseDates struct {
+			Results []struct {
+				ISO31661     string `json:"iso_3166_1"`
+				ReleaseDates []struct {
+					Certification string `json:"certification"`
+				} `json:"release_dates"`
+			} `json:"results"`
+		} `json:"release_dates"`
 	}
-	q := url.Values{"append_to_response": {"credits,external_ids"}}
-	if err := c.doJSON(ctx, fmt.Sprintf("/movie/%d", id), q, &d); err != nil {
+	q := url.Values{"append_to_response": {"credits,external_ids,keywords,videos,release_dates,images"}}
+	rawBody, err := c.doRawJSON(ctx, fmt.Sprintf("/movie/%d", id), q)
+	if err != nil {
+		return format.CatalogItem{}, err
+	}
+	if err := json.Unmarshal(rawBody, &d); err != nil {
 		return format.CatalogItem{}, err
 	}
 	if d.Adult || strings.TrimSpace(d.Title) == "" {
@@ -364,6 +396,8 @@ func (c *Client) fetchMovie(ctx context.Context, id int) (format.CatalogItem, er
 		ExternalIDs:   ext,
 		Rating:        d.VoteAverage,
 		Votes:         d.VoteCount,
+		ContentRating: extractMovieCertification(d.ReleaseDates.Results),
+		Raw:           compactRawJSON(rawBody),
 	}, nil
 }
 
@@ -398,9 +432,19 @@ func (c *Client) fetchTV(ctx context.Context, id int) (format.CatalogItem, error
 				Name string `json:"name"`
 			} `json:"cast"`
 		} `json:"credits"`
+		ContentRatings struct {
+			Results []struct {
+				ISO31661 string `json:"iso_3166_1"`
+				Rating   string `json:"rating"`
+			} `json:"results"`
+		} `json:"content_ratings"`
 	}
-	q := url.Values{"append_to_response": {"credits,external_ids"}}
-	if err := c.doJSON(ctx, fmt.Sprintf("/tv/%d", id), q, &d); err != nil {
+	q := url.Values{"append_to_response": {"credits,external_ids,keywords,videos,content_ratings,images"}}
+	rawBody, err := c.doRawJSON(ctx, fmt.Sprintf("/tv/%d", id), q)
+	if err != nil {
+		return format.CatalogItem{}, err
+	}
+	if err := json.Unmarshal(rawBody, &d); err != nil {
 		return format.CatalogItem{}, err
 	}
 	if d.Adult || strings.TrimSpace(d.Name) == "" {
@@ -463,6 +507,8 @@ func (c *Client) fetchTV(ctx context.Context, id int) (format.CatalogItem, error
 		ExternalIDs:   ext,
 		Rating:        d.VoteAverage,
 		Votes:         d.VoteCount,
+		ContentRating: extractTVCertification(d.ContentRatings.Results),
+		Raw:           compactRawJSON(rawBody),
 	}, nil
 }
 
@@ -606,4 +652,48 @@ func parseYear(dateStr string) int32 {
 		return 0
 	}
 	return int32(y)
+}
+
+func extractMovieCertification(results []struct {
+	ISO31661     string `json:"iso_3166_1"`
+	ReleaseDates []struct {
+		Certification string `json:"certification"`
+	} `json:"release_dates"`
+}) string {
+	var fallback string
+	for _, r := range results {
+		for _, rd := range r.ReleaseDates {
+			cert := strings.TrimSpace(rd.Certification)
+			if cert == "" {
+				continue
+			}
+			if r.ISO31661 == "US" {
+				return cert
+			}
+			if fallback == "" {
+				fallback = cert
+			}
+		}
+	}
+	return fallback
+}
+
+func extractTVCertification(results []struct {
+	ISO31661 string `json:"iso_3166_1"`
+	Rating   string `json:"rating"`
+}) string {
+	var fallback string
+	for _, r := range results {
+		cert := strings.TrimSpace(r.Rating)
+		if cert == "" {
+			continue
+		}
+		if r.ISO31661 == "US" {
+			return cert
+		}
+		if fallback == "" {
+			fallback = cert
+		}
+	}
+	return fallback
 }
