@@ -22,8 +22,9 @@ import (
 )
 
 const (
-	waveMovies = 1000
-	waveTV     = 400
+	waveMovies      = 1000
+	waveTV          = 400
+	flushEveryWaves = 5
 )
 
 type fetchJob struct {
@@ -36,7 +37,7 @@ func main() {
 	log.SetPrefix("[aether-catalog] ")
 
 	if len(os.Args) < 2 {
-	fmt.Fprintf(os.Stderr, "usage: aether-catalog <sync|verify> [flags]\n")
+		fmt.Fprintf(os.Stderr, "usage: aether-catalog <sync|verify> [flags]\n")
 		os.Exit(2)
 	}
 
@@ -212,6 +213,27 @@ func runSync(args []string) error {
 	}
 
 	var allRecords []format.Record
+	totalFlushedRecords := 0
+	flushFrame := func(forceBase bool) error {
+		frameKind := "delta"
+		if len(idx.Frames) == 0 {
+			frameKind = "base"
+		}
+		if len(allRecords) == 0 && !(forceBase && frameKind == "base") {
+			return nil
+		}
+		fm, err := format.AppendFrameToFile(catPath, idx, frameKind, today, allRecords)
+		if err != nil {
+			return fmt.Errorf("append frame: %w", err)
+		}
+		totalFlushedRecords += fm.Records
+		allRecords = nil
+		if err := writeJSONAtomic(idxPath, idx); err != nil {
+			return fmt.Errorf("write index.json: %w", err)
+		}
+		log.Printf("flushed %s frame #%d: offset=%d len=%d records=%d (run_total=%d)", fm.Kind, fm.ID, fm.Offset, fm.Len, fm.Records, totalFlushedRecords)
+		return nil
+	}
 	processBatch := func(jobs []fetchJob) error {
 		if len(jobs) == 0 {
 			return nil
@@ -330,14 +352,19 @@ func runSync(args []string) error {
 
 			bs.MovieCursor = mEnd
 			bs.TVCursor = tEnd
-			log.Printf("wave #%d elapsed=%s: movies %d/%d, tv %d/%d, records=%d",
+			log.Printf("wave #%d elapsed=%s: movies %d/%d, tv %d/%d, buffered=%d, total=%d",
 				waveNum, time.Since(runStart).Round(time.Second),
-				bs.MovieCursor, len(mIDs), bs.TVCursor, len(tIDs), len(allRecords))
+				bs.MovieCursor, len(mIDs), bs.TVCursor, len(tIDs), len(allRecords), totalFlushedRecords+len(allRecords))
+			if waveNum%flushEveryWaves == 0 && len(allRecords) > 0 {
+				if err := flushFrame(false); err != nil {
+					return err
+				}
+			}
 		}
 
 		bs.Complete = (bs.MovieCursor >= len(mIDs) && bs.TVCursor >= len(tIDs))
 		log.Printf("bootstrap progress: movies %d/%d, tv %d/%d (complete=%v, total_records_this_run=%d)",
-			bs.MovieCursor, len(mIDs), bs.TVCursor, len(tIDs), bs.Complete, len(allRecords))
+			bs.MovieCursor, len(mIDs), bs.TVCursor, len(tIDs), bs.Complete, totalFlushedRecords+len(allRecords))
 
 	case "delta":
 		startDate := now.AddDate(0, 0, -2).Format("2006-01-02")
@@ -381,16 +408,8 @@ func runSync(args []string) error {
 		return fmt.Errorf("unknown mode %q", effectiveMode)
 	}
 
-	frameKind := "delta"
-	if len(idx.Frames) == 0 {
-		frameKind = "base"
-	}
-	if len(allRecords) > 0 || frameKind == "base" {
-		fm, err := format.AppendFrameToFile(catPath, idx, frameKind, today, allRecords)
-		if err != nil {
-			return fmt.Errorf("append frame: %w", err)
-		}
-		log.Printf("appended %s frame #%d: offset=%d len=%d records=%d", fm.Kind, fm.ID, fm.Offset, fm.Len, fm.Records)
+	if err := flushFrame(true); err != nil {
+		return err
 	}
 
 	if err := writeJSONAtomic(idxPath, idx); err != nil {
