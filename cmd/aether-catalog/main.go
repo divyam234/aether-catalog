@@ -393,7 +393,7 @@ func runSync(args []string) error {
 	if err := writeJSONAtomic(idxPath, idx); err != nil {
 		return fmt.Errorf("write index.json: %w", err)
 	}
-	if err := writeJSONAtomic(shelvesPath, shelves); err != nil {
+	if err := writeJSONMinifiedAtomic(shelvesPath, shelves); err != nil {
 		return fmt.Errorf("write shelves.json: %w", err)
 	}
 	log.Printf("wrote %s, %s, and %s in %s", catPath, idxPath, shelvesPath, time.Since(runStart).Round(time.Second))
@@ -655,4 +655,16 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func writeJSONMinifiedAtomic(path string, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }

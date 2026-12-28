@@ -466,7 +466,10 @@ func (c *Client) fetchTV(ctx context.Context, id int) (format.CatalogItem, error
 	}, nil
 }
 
-// FetchShelves retrieves weekly trending movies/series and upcoming releases for shelves.json.
+// FetchShelves retrieves live TMDB shelves and upcoming releases for shelves.json.
+// For large lists (trending/popular), it fetches up to maxListPages (20 items/page,
+// capped at TMDB's 500-page limit) and returns only the top slice as priority IDs
+// so delta syncs don't re-fetch thousands of already-indexed items every run.
 func (c *Client) FetchShelves(ctx context.Context) (*format.Shelves, []int, []int, error) {
 	out := &format.Shelves{
 		Version:   format.FormatVersion,
@@ -474,51 +477,121 @@ func (c *Client) FetchShelves(ctx context.Context) (*format.Shelves, []int, []in
 		Shelves:   make(map[string][]string),
 	}
 
+	type shelfItem struct {
+		ID           int    `json:"id"`
+		Title        string `json:"title"`
+		Name         string `json:"name"`
+		ReleaseDate  string `json:"release_date"`
+		FirstAirDate string `json:"first_air_date"`
+		PosterPath   string `json:"poster_path"`
+	}
 	type listResp struct {
-		Results []struct {
-			ID           int    `json:"id"`
-			Title        string `json:"title"`
-			Name         string `json:"name"`
-			ReleaseDate  string `json:"release_date"`
-			FirstAirDate string `json:"first_air_date"`
-			PosterPath   string `json:"poster_path"`
-		} `json:"results"`
+		Results    []shelfItem `json:"results"`
+		TotalPages int         `json:"total_pages"`
 	}
 
-	var movieIDs, tvIDs []int
+	fetchList := func(path string, maxPages int) ([]shelfItem, error) {
+		var items []shelfItem
+		seen := make(map[int]bool)
+		for page := 1; page <= maxPages; page++ {
+			var res listResp
+			q := url.Values{"page": {strconv.Itoa(page)}}
+			if err := c.doJSON(ctx, path, q, &res); err != nil {
+				if page == 1 {
+					return nil, err
+				}
+				break
+			}
+			for _, r := range res.Results {
+				if r.ID <= 0 || seen[r.ID] {
+					continue
+				}
+				seen[r.ID] = true
+				items = append(items, r)
+			}
+			if page >= res.TotalPages || len(res.Results) == 0 {
+				break
+			}
+		}
+		return items, nil
+	}
 
-	var trMovies listResp
-	if err := c.doJSON(ctx, "/trending/movie/week", nil, &trMovies); err != nil {
-		return nil, nil, nil, err
-	}
-	for _, r := range trMovies.Results {
-		out.Shelves["trending:movie"] = append(out.Shelves["trending:movie"], fmt.Sprintf("tmdb:movie:%d", r.ID))
-		movieIDs = append(movieIDs, r.ID)
+	const (
+		ensureTopN   = 60
+		maxListPages = 500 // TMDB API hard cap (10,000 items/shelf)
+	)
+
+	type shelfSpec struct {
+		key      string
+		path     string
+		kind     string
+		maxPages int
+		required bool
+		calendar bool
 	}
 
-	var trTV listResp
-	if err := c.doJSON(ctx, "/trending/tv/week", nil, &trTV); err != nil {
-		return nil, nil, nil, err
-	}
-	for _, r := range trTV.Results {
-		out.Shelves["trending:series"] = append(out.Shelves["trending:series"], fmt.Sprintf("tmdb:series:%d", r.ID))
-		tvIDs = append(tvIDs, r.ID)
+	specs := []shelfSpec{
+		{key: "trending:movie", path: "/trending/movie/week", kind: "movie", maxPages: maxListPages, required: true},
+		{key: "trending:movie:day", path: "/trending/movie/day", kind: "movie", maxPages: maxListPages},
+		{key: "trending:series", path: "/trending/tv/week", kind: "series", maxPages: maxListPages, required: true},
+		{key: "trending:series:day", path: "/trending/tv/day", kind: "series", maxPages: maxListPages},
+		{key: "popular:movie", path: "/movie/popular", kind: "movie", maxPages: maxListPages},
+		{key: "popular:series", path: "/tv/popular", kind: "series", maxPages: maxListPages},
+		{key: "now_playing:movie", path: "/movie/now_playing", kind: "movie", maxPages: maxListPages},
+		{key: "upcoming:movie", path: "/movie/upcoming", kind: "movie", maxPages: maxListPages, calendar: true},
+		{key: "on_the_air:series", path: "/tv/on_the_air", kind: "series", maxPages: maxListPages},
+		{key: "airing_today:series", path: "/tv/airing_today", kind: "series", maxPages: maxListPages},
 	}
 
-	var upcoming listResp
-	if err := c.doJSON(ctx, "/movie/upcoming", nil, &upcoming); err == nil {
-		for _, r := range upcoming.Results {
-			if r.ReleaseDate != "" {
+	var (
+		movieIDs []int
+		tvIDs    []int
+		seenMov  = make(map[int]bool)
+		seenTV   = make(map[int]bool)
+	)
+	addPriority := func(kind string, id int) {
+		if id <= 0 {
+			return
+		}
+		if kind == "series" {
+			if !seenTV[id] {
+				seenTV[id] = true
+				tvIDs = append(tvIDs, id)
+			}
+			return
+		}
+		if !seenMov[id] {
+			seenMov[id] = true
+			movieIDs = append(movieIDs, id)
+		}
+	}
+
+	for _, sp := range specs {
+		items, err := fetchList(sp.path, sp.maxPages)
+		if err != nil {
+			if sp.required {
+				return nil, nil, nil, fmt.Errorf("fetch shelf %s: %w", sp.key, err)
+			}
+			continue
+		}
+		ids := make([]string, 0, len(items))
+		for i, r := range items {
+			fullID := fmt.Sprintf("tmdb:%s:%d", sp.kind, r.ID)
+			ids = append(ids, fullID)
+			if i < ensureTopN {
+				addPriority(sp.kind, r.ID)
+			}
+			if sp.calendar && r.ReleaseDate != "" {
 				out.Calendar = append(out.Calendar, format.CalendarSlot{
-					ID:          fmt.Sprintf("tmdb:movie:%d", r.ID),
-					Kind:        "movie",
+					ID:          fullID,
+					Kind:        sp.kind,
 					Title:       r.Title,
 					ReleaseDate: r.ReleaseDate,
 					Poster:      r.PosterPath,
 				})
-				movieIDs = append(movieIDs, r.ID)
 			}
 		}
+		out.Shelves[sp.key] = ids
 	}
 
 	return out, movieIDs, tvIDs, nil
