@@ -2,7 +2,6 @@ package tmdb
 
 import (
 	"bufio"
-	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -84,9 +83,9 @@ func (c *Client) applyAuth(req *http.Request) {
 	req.URL.RawQuery = q.Encode()
 }
 
-func (c *Client) doRawJSON(ctx context.Context, path string, query url.Values) ([]byte, error) {
+func (c *Client) doJSON(ctx context.Context, path string, query url.Values, out any) error {
 	if c.APIKey == "" {
-		return nil, fmt.Errorf("TMDB_API_KEY is required")
+		return fmt.Errorf("TMDB_API_KEY is required")
 	}
 	u := c.BaseURL + path
 	if len(query) > 0 {
@@ -96,11 +95,11 @@ func (c *Client) doRawJSON(ctx context.Context, path string, query url.Values) (
 	var lastErr error
 	for attempt := 0; attempt < 4; attempt++ {
 		if err := c.waitRateLimit(ctx); err != nil {
-			return nil, err
+			return err
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		c.applyAuth(req)
 		req.Header.Set("Accept", "application/json")
@@ -132,33 +131,14 @@ func (c *Client) doRawJSON(ctx context.Context, path string, query url.Values) (
 			continue
 		}
 		if resp.StatusCode == http.StatusNotFound {
-			return nil, ErrNotFound
+			return ErrNotFound
 		}
 		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("tmdb status %d on %s: %s", resp.StatusCode, path, string(body))
+			return fmt.Errorf("tmdb status %d on %s: %s", resp.StatusCode, path, string(body))
 		}
-		return body, nil
+		return json.Unmarshal(body, out)
 	}
-	return nil, lastErr
-}
-
-func (c *Client) doJSON(ctx context.Context, path string, query url.Values, out any) error {
-	body, err := c.doRawJSON(ctx, path, query)
-	if err != nil {
-		return err
-	}
-	return json.Unmarshal(body, out)
-}
-
-func compactRawJSON(body []byte) json.RawMessage {
-	if len(body) == 0 {
-		return nil
-	}
-	var buf bytes.Buffer
-	if err := json.Compact(&buf, body); err != nil {
-		return append(json.RawMessage(nil), body...)
-	}
-	return json.RawMessage(buf.Bytes())
+	return lastErr
 }
 
 var ErrNotFound = fmt.Errorf("tmdb item not found")
@@ -292,50 +272,190 @@ func (c *Client) FetchItem(ctx context.Context, kind string, tmdbID int) (format
 }
 
 func (c *Client) fetchMovie(ctx context.Context, id int) (format.CatalogItem, error) {
-	q := url.Values{"append_to_response": {"credits,external_ids,keywords,videos,release_dates,images"}}
-	rawBody, err := c.doRawJSON(ctx, fmt.Sprintf("/movie/%d", id), q)
-	if err != nil {
-		return format.CatalogItem{}, err
-	}
 	var d struct {
-		ID    int    `json:"id"`
-		Title string `json:"title"`
-		Adult bool   `json:"adult"`
+		ID                  int                        `json:"id"`
+		Adult               bool                       `json:"adult"`
+		Softcore            bool                       `json:"softcore"`
+		Title               string                     `json:"title"`
+		OriginalTitle       string                     `json:"original_title"`
+		Overview            string                     `json:"overview"`
+		Tagline             string                     `json:"tagline"`
+		Homepage            string                     `json:"homepage"`
+		Status              string                     `json:"status"`
+		OriginalLanguage    string                     `json:"original_language"`
+		OriginCountry       []string                   `json:"origin_country"`
+		ReleaseDate         string                     `json:"release_date"`
+		Runtime             int                        `json:"runtime"`
+		Budget              int64                      `json:"budget"`
+		Revenue             int64                      `json:"revenue"`
+		Video               bool                       `json:"video"`
+		Popularity          float64                    `json:"popularity"`
+		VoteAverage         float64                    `json:"vote_average"`
+		VoteCount           int32                      `json:"vote_count"`
+		PosterPath          string                     `json:"poster_path"`
+		BackdropPath        string                     `json:"backdrop_path"`
+		IMDBID              string                     `json:"imdb_id"`
+		BelongsToCollection *format.Collection         `json:"belongs_to_collection"`
+		Genres              []format.Genre             `json:"genres"`
+		ProductionCompanies []format.ProductionCompany `json:"production_companies"`
+		ProductionCountries []format.ProductionCountry `json:"production_countries"`
+		SpokenLanguages     []format.SpokenLanguage    `json:"spoken_languages"`
+		Credits             *format.Credits            `json:"credits"`
+		ExternalIDs         *format.ExternalIDs        `json:"external_ids"`
+		Keywords            struct {
+			Keywords []format.Keyword `json:"keywords"`
+		} `json:"keywords"`
+		Videos struct {
+			Results []format.Video `json:"results"`
+		} `json:"videos"`
+		ReleaseDates struct {
+			Results []format.CountryReleaseDates `json:"results"`
+		} `json:"release_dates"`
+		Images *format.Images `json:"images"`
 	}
-	if err := json.Unmarshal(rawBody, &d); err != nil {
+	q := url.Values{"append_to_response": {"credits,external_ids,keywords,videos,release_dates,images"}}
+	if err := c.doJSON(ctx, fmt.Sprintf("/movie/%d", id), q, &d); err != nil {
 		return format.CatalogItem{}, err
 	}
 	if d.Adult || strings.TrimSpace(d.Title) == "" {
 		return format.CatalogItem{}, ErrNotFound
 	}
 	return format.CatalogItem{
-		ID:   fmt.Sprintf("tmdb:movie:%d", d.ID),
-		Kind: "movie",
-		Raw:  compactRawJSON(rawBody),
+		ID:                  fmt.Sprintf("tmdb:movie:%d", d.ID),
+		Kind:                "movie",
+		TMDBID:              d.ID,
+		Adult:               d.Adult,
+		Softcore:            d.Softcore,
+		Title:               d.Title,
+		OriginalTitle:       d.OriginalTitle,
+		Overview:            d.Overview,
+		Tagline:             d.Tagline,
+		Homepage:            d.Homepage,
+		Status:              d.Status,
+		OriginalLanguage:    d.OriginalLanguage,
+		OriginCountry:       d.OriginCountry,
+		ReleaseDate:         d.ReleaseDate,
+		Runtime:             d.Runtime,
+		Budget:              d.Budget,
+		Revenue:             d.Revenue,
+		Video:               d.Video,
+		Popularity:          d.Popularity,
+		VoteAverage:         d.VoteAverage,
+		VoteCount:           d.VoteCount,
+		PosterPath:          d.PosterPath,
+		BackdropPath:        d.BackdropPath,
+		IMDBID:              d.IMDBID,
+		BelongsToCollection: d.BelongsToCollection,
+		Genres:              d.Genres,
+		ProductionCompanies: d.ProductionCompanies,
+		ProductionCountries: d.ProductionCountries,
+		SpokenLanguages:     d.SpokenLanguages,
+		Credits:             d.Credits,
+		ExternalIDs:         d.ExternalIDs,
+		Keywords:            d.Keywords.Keywords,
+		Videos:              d.Videos.Results,
+		ReleaseDates:        d.ReleaseDates.Results,
+		Images:              d.Images,
 	}, nil
 }
 
 func (c *Client) fetchTV(ctx context.Context, id int) (format.CatalogItem, error) {
-	q := url.Values{"append_to_response": {"credits,external_ids,keywords,videos,content_ratings,images"}}
-	rawBody, err := c.doRawJSON(ctx, fmt.Sprintf("/tv/%d", id), q)
-	if err != nil {
-		return format.CatalogItem{}, err
-	}
 	var d struct {
-		ID    int    `json:"id"`
-		Name  string `json:"name"`
-		Adult bool   `json:"adult"`
+		ID                  int                        `json:"id"`
+		Adult               bool                       `json:"adult"`
+		Softcore            bool                       `json:"softcore"`
+		Name                string                     `json:"name"`
+		OriginalName        string                     `json:"original_name"`
+		Overview            string                     `json:"overview"`
+		Tagline             string                     `json:"tagline"`
+		Homepage            string                     `json:"homepage"`
+		Status              string                     `json:"status"`
+		Type                string                     `json:"type"`
+		OriginalLanguage    string                     `json:"original_language"`
+		OriginCountry       []string                   `json:"origin_country"`
+		Languages           []string                   `json:"languages"`
+		FirstAirDate        string                     `json:"first_air_date"`
+		LastAirDate         string                     `json:"last_air_date"`
+		InProduction        bool                       `json:"in_production"`
+		EpisodeRunTime      []int                      `json:"episode_run_time"`
+		NumberOfSeasons     int                        `json:"number_of_seasons"`
+		NumberOfEpisodes    int                        `json:"number_of_episodes"`
+		Popularity          float64                    `json:"popularity"`
+		VoteAverage         float64                    `json:"vote_average"`
+		VoteCount           int32                      `json:"vote_count"`
+		PosterPath          string                     `json:"poster_path"`
+		BackdropPath        string                     `json:"backdrop_path"`
+		Genres              []format.Genre             `json:"genres"`
+		ProductionCompanies []format.ProductionCompany `json:"production_companies"`
+		ProductionCountries []format.ProductionCountry `json:"production_countries"`
+		SpokenLanguages     []format.SpokenLanguage    `json:"spoken_languages"`
+		Networks            []format.Network           `json:"networks"`
+		CreatedBy           []format.Creator           `json:"created_by"`
+		Seasons             []format.Season            `json:"seasons"`
+		LastEpisodeToAir    *format.Episode            `json:"last_episode_to_air"`
+		NextEpisodeToAir    *format.Episode            `json:"next_episode_to_air"`
+		Credits             *format.Credits            `json:"credits"`
+		ExternalIDs         *format.ExternalIDs        `json:"external_ids"`
+		Keywords            struct {
+			Results []format.Keyword `json:"results"`
+		} `json:"keywords"`
+		Videos struct {
+			Results []format.Video `json:"results"`
+		} `json:"videos"`
+		ContentRatings struct {
+			Results []format.ContentRating `json:"results"`
+		} `json:"content_ratings"`
+		Images *format.Images `json:"images"`
 	}
-	if err := json.Unmarshal(rawBody, &d); err != nil {
+	q := url.Values{"append_to_response": {"credits,external_ids,keywords,videos,content_ratings,images"}}
+	if err := c.doJSON(ctx, fmt.Sprintf("/tv/%d", id), q, &d); err != nil {
 		return format.CatalogItem{}, err
 	}
 	if d.Adult || strings.TrimSpace(d.Name) == "" {
 		return format.CatalogItem{}, ErrNotFound
 	}
 	return format.CatalogItem{
-		ID:   fmt.Sprintf("tmdb:series:%d", d.ID),
-		Kind: "series",
-		Raw:  compactRawJSON(rawBody),
+		ID:                  fmt.Sprintf("tmdb:series:%d", d.ID),
+		Kind:                "series",
+		TMDBID:              d.ID,
+		Adult:               d.Adult,
+		Softcore:            d.Softcore,
+		Title:               d.Name,
+		OriginalTitle:       d.OriginalName,
+		Overview:            d.Overview,
+		Tagline:             d.Tagline,
+		Homepage:            d.Homepage,
+		Status:              d.Status,
+		Type:                d.Type,
+		OriginalLanguage:    d.OriginalLanguage,
+		OriginCountry:       d.OriginCountry,
+		Languages:           d.Languages,
+		FirstAirDate:        d.FirstAirDate,
+		LastAirDate:         d.LastAirDate,
+		InProduction:        d.InProduction,
+		EpisodeRunTime:      d.EpisodeRunTime,
+		NumberOfSeasons:     d.NumberOfSeasons,
+		NumberOfEpisodes:    d.NumberOfEpisodes,
+		Popularity:          d.Popularity,
+		VoteAverage:         d.VoteAverage,
+		VoteCount:           d.VoteCount,
+		PosterPath:          d.PosterPath,
+		BackdropPath:        d.BackdropPath,
+		Genres:              d.Genres,
+		ProductionCompanies: d.ProductionCompanies,
+		ProductionCountries: d.ProductionCountries,
+		SpokenLanguages:     d.SpokenLanguages,
+		Networks:            d.Networks,
+		CreatedBy:           d.CreatedBy,
+		Seasons:             d.Seasons,
+		LastEpisodeToAir:    d.LastEpisodeToAir,
+		NextEpisodeToAir:    d.NextEpisodeToAir,
+		Credits:             d.Credits,
+		ExternalIDs:         d.ExternalIDs,
+		Keywords:            d.Keywords.Results,
+		Videos:              d.Videos.Results,
+		ContentRatings:      d.ContentRatings.Results,
+		Images:              d.Images,
 	}, nil
 }
 

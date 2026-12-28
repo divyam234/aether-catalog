@@ -11,8 +11,6 @@ import (
 	"io"
 	"math"
 	"os"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -79,138 +77,233 @@ type CalendarSlot struct {
 	Poster      string `json:"poster,omitempty"`
 }
 
-// CatalogItem is the JSON metadata payload for OpUpsertItem.
-// It stores the canonical ID, media kind, and the full compacted TMDB API payload.
+// CatalogItem is the strongly-typed JSON metadata payload for OpUpsertItem,
+// containing every field returned by TMDB /movie/{id} or /tv/{id} with
+// append_to_response=credits,external_ids,keywords,videos,release_dates|content_ratings,images.
 type CatalogItem struct {
-	ID   string          `json:"id"`
-	Kind string          `json:"kind"` // "movie" | "series"
-	Raw  json.RawMessage `json:"raw"`
+	ID                  string                `json:"id"`
+	Kind                string                `json:"kind"` // "movie" | "series"
+	TMDBID              int                   `json:"tmdb_id"`
+	Adult               bool                  `json:"adult,omitempty"`
+	Softcore            bool                  `json:"softcore,omitempty"`
+	Title               string                `json:"title,omitempty"`
+	OriginalTitle       string                `json:"original_title,omitempty"`
+	Overview            string                `json:"overview,omitempty"`
+	Tagline             string                `json:"tagline,omitempty"`
+	Homepage            string                `json:"homepage,omitempty"`
+	Status              string                `json:"status,omitempty"`
+	Type                string                `json:"type,omitempty"`
+	OriginalLanguage    string                `json:"original_language,omitempty"`
+	OriginCountry       []string              `json:"origin_country,omitempty"`
+	Languages           []string              `json:"languages,omitempty"`
+	ReleaseDate         string                `json:"release_date,omitempty"`
+	FirstAirDate        string                `json:"first_air_date,omitempty"`
+	LastAirDate         string                `json:"last_air_date,omitempty"`
+	InProduction        bool                  `json:"in_production,omitempty"`
+	Runtime             int                   `json:"runtime,omitempty"`
+	EpisodeRunTime      []int                 `json:"episode_run_time,omitempty"`
+	NumberOfSeasons     int                   `json:"number_of_seasons,omitempty"`
+	NumberOfEpisodes    int                   `json:"number_of_episodes,omitempty"`
+	Budget              int64                 `json:"budget,omitempty"`
+	Revenue             int64                 `json:"revenue,omitempty"`
+	Video               bool                  `json:"video,omitempty"`
+	Popularity          float64               `json:"popularity,omitempty"`
+	VoteAverage         float64               `json:"vote_average,omitempty"`
+	VoteCount           int32                 `json:"vote_count,omitempty"`
+	PosterPath          string                `json:"poster_path,omitempty"`
+	BackdropPath        string                `json:"backdrop_path,omitempty"`
+	IMDBID              string                `json:"imdb_id,omitempty"`
+	BelongsToCollection *Collection           `json:"belongs_to_collection,omitempty"`
+	Genres              []Genre               `json:"genres,omitempty"`
+	ProductionCompanies []ProductionCompany   `json:"production_companies,omitempty"`
+	ProductionCountries []ProductionCountry   `json:"production_countries,omitempty"`
+	SpokenLanguages     []SpokenLanguage      `json:"spoken_languages,omitempty"`
+	Networks            []Network             `json:"networks,omitempty"`
+	CreatedBy           []Creator             `json:"created_by,omitempty"`
+	Seasons             []Season              `json:"seasons,omitempty"`
+	LastEpisodeToAir    *Episode              `json:"last_episode_to_air,omitempty"`
+	NextEpisodeToAir    *Episode              `json:"next_episode_to_air,omitempty"`
+	Credits             *Credits              `json:"credits,omitempty"`
+	ExternalIDs         *ExternalIDs          `json:"external_ids,omitempty"`
+	Keywords            []Keyword             `json:"keywords,omitempty"`
+	Videos              []Video               `json:"videos,omitempty"`
+	ReleaseDates        []CountryReleaseDates `json:"release_dates,omitempty"`
+	ContentRatings      []ContentRating       `json:"content_ratings,omitempty"`
+	Images              *Images               `json:"images,omitempty"`
 }
 
-// ParsedSummary holds in-memory fields extracted from CatalogItem.Raw for
-// filtering and semantic embedding document construction.
-type ParsedSummary struct {
-	Title         string
-	OriginalTitle string
-	Overview      string
-	Tagline       string
-	Year          int32
-	Genres        []string
-	Studios       []string
-	Directors     []string
-	Cast          []string
-	Poster        string
-	Votes         int32
+type Collection struct {
+	ID           int    `json:"id"`
+	Name         string `json:"name"`
+	PosterPath   string `json:"poster_path,omitempty"`
+	BackdropPath string `json:"backdrop_path,omitempty"`
 }
 
-// ParseSummary extracts normalized fields from the raw TMDB JSON payload.
-func (c CatalogItem) ParseSummary() ParsedSummary {
-	if len(c.Raw) == 0 {
-		return ParsedSummary{}
-	}
-	var d struct {
-		Title         string `json:"title"`
-		OriginalTitle string `json:"original_title"`
-		Name          string `json:"name"`
-		OriginalName  string `json:"original_name"`
-		Overview      string `json:"overview"`
-		Tagline       string `json:"tagline"`
-		ReleaseDate   string `json:"release_date"`
-		FirstAirDate  string `json:"first_air_date"`
-		PosterPath    string `json:"poster_path"`
-		VoteCount     int32  `json:"vote_count"`
-		Genres        []struct {
-			Name string `json:"name"`
-		} `json:"genres"`
-		ProductionCompanies []struct {
-			Name string `json:"name"`
-		} `json:"production_companies"`
-		Networks []struct {
-			Name string `json:"name"`
-		} `json:"networks"`
-		CreatedBy []struct {
-			Name string `json:"name"`
-		} `json:"created_by"`
-		Credits struct {
-			Cast []struct {
-				Name string `json:"name"`
-			} `json:"cast"`
-			Crew []struct {
-				Name string `json:"name"`
-				Job  string `json:"job"`
-			} `json:"crew"`
-		} `json:"credits"`
-	}
-	if err := json.Unmarshal(c.Raw, &d); err != nil {
-		return ParsedSummary{}
-	}
+type Genre struct {
+	ID   int    `json:"id"`
+	Name string `json:"name"`
+}
 
-	s := ParsedSummary{
-		Title:         d.Title,
-		OriginalTitle: d.OriginalTitle,
-		Overview:      d.Overview,
-		Tagline:       d.Tagline,
-		Poster:        d.PosterPath,
-		Votes:         d.VoteCount,
-	}
-	dateStr := d.ReleaseDate
-	if c.Kind == "series" {
-		s.Title = d.Name
-		s.OriginalTitle = d.OriginalName
-		dateStr = d.FirstAirDate
-		for _, cb := range d.CreatedBy {
-			if cb.Name != "" {
-				s.Directors = append(s.Directors, cb.Name)
-				if len(s.Directors) >= 3 {
-					break
-				}
-			}
-		}
-		for _, n := range d.Networks {
-			if n.Name != "" {
-				s.Studios = append(s.Studios, n.Name)
-				if len(s.Studios) >= 3 {
-					break
-				}
-			}
-		}
-	} else {
-		for _, cr := range d.Credits.Crew {
-			if cr.Job == "Director" && cr.Name != "" {
-				s.Directors = append(s.Directors, cr.Name)
-				if len(s.Directors) >= 3 {
-					break
-				}
-			}
-		}
-		for _, pc := range d.ProductionCompanies {
-			if pc.Name != "" {
-				s.Studios = append(s.Studios, pc.Name)
-				if len(s.Studios) >= 3 {
-					break
-				}
-			}
-		}
-	}
-	if len(dateStr) >= 4 {
-		if y, err := strconv.Atoi(strings.TrimSpace(dateStr[:4])); err == nil {
-			s.Year = int32(y)
-		}
-	}
-	for _, g := range d.Genres {
-		if g.Name != "" {
-			s.Genres = append(s.Genres, g.Name)
-		}
-	}
-	for _, ca := range d.Credits.Cast {
-		if ca.Name != "" {
-			s.Cast = append(s.Cast, ca.Name)
-			if len(s.Cast) >= 6 {
-				break
-			}
-		}
-	}
-	return s
+type ProductionCompany struct {
+	ID            int    `json:"id"`
+	LogoPath      string `json:"logo_path,omitempty"`
+	Name          string `json:"name"`
+	OriginCountry string `json:"origin_country,omitempty"`
+}
+
+type ProductionCountry struct {
+	ISO31661 string `json:"iso_3166_1"`
+	Name     string `json:"name"`
+}
+
+type SpokenLanguage struct {
+	EnglishName string `json:"english_name,omitempty"`
+	ISO6391     string `json:"iso_639_1"`
+	Name        string `json:"name"`
+}
+
+type Network struct {
+	ID            int    `json:"id"`
+	LogoPath      string `json:"logo_path,omitempty"`
+	Name          string `json:"name"`
+	OriginCountry string `json:"origin_country,omitempty"`
+}
+
+type Creator struct {
+	ID           int    `json:"id"`
+	CreditID     string `json:"credit_id,omitempty"`
+	Name         string `json:"name"`
+	OriginalName string `json:"original_name,omitempty"`
+	Gender       int    `json:"gender,omitempty"`
+	ProfilePath  string `json:"profile_path,omitempty"`
+}
+
+type Season struct {
+	AirDate      string  `json:"air_date,omitempty"`
+	EpisodeCount int     `json:"episode_count,omitempty"`
+	ID           int     `json:"id"`
+	Name         string  `json:"name"`
+	Overview     string  `json:"overview,omitempty"`
+	PosterPath   string  `json:"poster_path,omitempty"`
+	SeasonNumber int     `json:"season_number"`
+	VoteAverage  float64 `json:"vote_average,omitempty"`
+}
+
+type Episode struct {
+	ID             int     `json:"id"`
+	Name           string  `json:"name"`
+	Overview       string  `json:"overview,omitempty"`
+	VoteAverage    float64 `json:"vote_average,omitempty"`
+	VoteCount      int     `json:"vote_count,omitempty"`
+	AirDate        string  `json:"air_date,omitempty"`
+	EpisodeNumber  int     `json:"episode_number"`
+	EpisodeType    string  `json:"episode_type,omitempty"`
+	ProductionCode string  `json:"production_code,omitempty"`
+	Runtime        int     `json:"runtime,omitempty"`
+	SeasonNumber   int     `json:"season_number"`
+	ShowID         int     `json:"show_id,omitempty"`
+	StillPath      string  `json:"still_path,omitempty"`
+}
+
+type Credits struct {
+	Cast []CastMember `json:"cast,omitempty"`
+	Crew []CrewMember `json:"crew,omitempty"`
+}
+
+type CastMember struct {
+	Adult              bool    `json:"adult,omitempty"`
+	Gender             int     `json:"gender,omitempty"`
+	ID                 int     `json:"id"`
+	KnownForDepartment string  `json:"known_for_department,omitempty"`
+	Name               string  `json:"name"`
+	OriginalName       string  `json:"original_name,omitempty"`
+	Popularity         float64 `json:"popularity,omitempty"`
+	ProfilePath        string  `json:"profile_path,omitempty"`
+	CastID             int     `json:"cast_id,omitempty"`
+	Character          string  `json:"character,omitempty"`
+	CreditID           string  `json:"credit_id,omitempty"`
+	Order              int     `json:"order"`
+}
+
+type CrewMember struct {
+	Adult              bool    `json:"adult,omitempty"`
+	Gender             int     `json:"gender,omitempty"`
+	ID                 int     `json:"id"`
+	KnownForDepartment string  `json:"known_for_department,omitempty"`
+	Name               string  `json:"name"`
+	OriginalName       string  `json:"original_name,omitempty"`
+	Popularity         float64 `json:"popularity,omitempty"`
+	ProfilePath        string  `json:"profile_path,omitempty"`
+	CreditID           string  `json:"credit_id,omitempty"`
+	Department         string  `json:"department,omitempty"`
+	Job                string  `json:"job,omitempty"`
+}
+
+type ExternalIDs struct {
+	IMDBID      string `json:"imdb_id,omitempty"`
+	FreebaseMID string `json:"freebase_mid,omitempty"`
+	FreebaseID  string `json:"freebase_id,omitempty"`
+	TVDBID      int    `json:"tvdb_id,omitempty"`
+	TVRageID    int    `json:"tvrage_id,omitempty"`
+	WikidataID  string `json:"wikidata_id,omitempty"`
+	FacebookID  string `json:"facebook_id,omitempty"`
+	InstagramID string `json:"instagram_id,omitempty"`
+	TwitterID   string `json:"twitter_id,omitempty"`
+}
+
+type Keyword struct {
+	ID   int    `json:"id"`
+	Name string `json:"name"`
+}
+
+type Video struct {
+	ISO6391     string `json:"iso_639_1,omitempty"`
+	ISO31661    string `json:"iso_3166_1,omitempty"`
+	Name        string `json:"name"`
+	Key         string `json:"key"`
+	Site        string `json:"site,omitempty"`
+	Size        int    `json:"size,omitempty"`
+	Type        string `json:"type,omitempty"`
+	Official    bool   `json:"official,omitempty"`
+	ID          string `json:"id,omitempty"`
+	PublishedAt string `json:"published_at,omitempty"`
+}
+
+type CountryReleaseDates struct {
+	ISO31661     string             `json:"iso_3166_1"`
+	ReleaseDates []ReleaseDateEntry `json:"release_dates,omitempty"`
+}
+
+type ReleaseDateEntry struct {
+	Certification string   `json:"certification,omitempty"`
+	Descriptors   []string `json:"descriptors,omitempty"`
+	ISO6391       string   `json:"iso_639_1,omitempty"`
+	Note          string   `json:"note,omitempty"`
+	ReleaseDate   string   `json:"release_date,omitempty"`
+	Type          int      `json:"type,omitempty"`
+}
+
+type ContentRating struct {
+	Descriptors []string `json:"descriptors,omitempty"`
+	ISO31661    string   `json:"iso_3166_1"`
+	Rating      string   `json:"rating"`
+}
+
+type Images struct {
+	Backdrops []Image `json:"backdrops,omitempty"`
+	Logos     []Image `json:"logos,omitempty"`
+	Posters   []Image `json:"posters,omitempty"`
+}
+
+type Image struct {
+	AspectRatio float64 `json:"aspect_ratio,omitempty"`
+	Height      int     `json:"height,omitempty"`
+	ISO31661    string  `json:"iso_3166_1,omitempty"`
+	ISO6391     string  `json:"iso_639_1,omitempty"`
+	FilePath    string  `json:"file_path"`
+	VoteAverage float64 `json:"vote_average,omitempty"`
+	VoteCount   int     `json:"vote_count,omitempty"`
+	Width       int     `json:"width,omitempty"`
 }
 
 // DeleteItem is the JSON metadata payload for OpDeleteItem.

@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,49 +25,113 @@ const (
 // BuildMediaDocument matches divyam234/aether/internal/embeddings.BuildMediaDocument
 // verbatim (omitting raw numeric rating so rating-only updates don't force re-embedding).
 func BuildMediaDocument(item format.CatalogItem) string {
-	s := item.ParseSummary()
 	var b strings.Builder
 	kindLabel := "Movie"
+	dateStr := item.ReleaseDate
 	if item.Kind == "series" {
 		kindLabel = "Series"
+		dateStr = item.FirstAirDate
 	}
 
 	b.WriteString("# Overview\n")
 	b.WriteString("Title: ")
-	b.WriteString(strings.TrimSpace(s.Title))
-	if orig := strings.TrimSpace(s.OriginalTitle); orig != "" && !strings.EqualFold(orig, s.Title) {
+	b.WriteString(strings.TrimSpace(item.Title))
+	if orig := strings.TrimSpace(item.OriginalTitle); orig != "" && !strings.EqualFold(orig, item.Title) {
 		b.WriteString("\nOriginal Title: ")
 		b.WriteString(orig)
 	}
-	if tag := strings.TrimSpace(s.Tagline); tag != "" {
+	if tag := strings.TrimSpace(item.Tagline); tag != "" {
 		b.WriteString("\nTagline: ")
 		b.WriteString(tag)
 	}
 
 	b.WriteString("\n\n# Attributes\nType: ")
 	b.WriteString(kindLabel)
-	if s.Year > 0 {
-		decade := (s.Year / 10) * 10
-		b.WriteString(fmt.Sprintf("\nEra: %d (%ds)", s.Year, decade))
-	}
-	if len(s.Genres) > 0 {
-		b.WriteString("\nGenres: ")
-		b.WriteString(strings.Join(s.Genres, ", "))
-	}
-	if len(s.Studios) > 0 {
-		b.WriteString("\nStudios: ")
-		b.WriteString(strings.Join(s.Studios, ", "))
-	}
-	if len(s.Directors) > 0 {
-		b.WriteString("\nDirectors: ")
-		b.WriteString(strings.Join(s.Directors, ", "))
-	}
-	if len(s.Cast) > 0 {
-		b.WriteString("\nCast: ")
-		b.WriteString(strings.Join(s.Cast, ", "))
+	if len(dateStr) >= 4 {
+		if year, err := strconv.Atoi(strings.TrimSpace(dateStr[:4])); err == nil && year > 0 {
+			decade := (year / 10) * 10
+			b.WriteString(fmt.Sprintf("\nEra: %d (%ds)", year, decade))
+		}
 	}
 
-	if ov := strings.TrimSpace(s.Overview); ov != "" {
+	var genres []string
+	for _, g := range item.Genres {
+		if g.Name != "" {
+			genres = append(genres, g.Name)
+		}
+	}
+	if len(genres) > 0 {
+		b.WriteString("\nGenres: ")
+		b.WriteString(strings.Join(genres, ", "))
+	}
+
+	var studios []string
+	if item.Kind == "series" {
+		for _, n := range item.Networks {
+			if n.Name != "" {
+				studios = append(studios, n.Name)
+				if len(studios) >= 3 {
+					break
+				}
+			}
+		}
+	} else {
+		for _, pc := range item.ProductionCompanies {
+			if pc.Name != "" {
+				studios = append(studios, pc.Name)
+				if len(studios) >= 3 {
+					break
+				}
+			}
+		}
+	}
+	if len(studios) > 0 {
+		b.WriteString("\nStudios: ")
+		b.WriteString(strings.Join(studios, ", "))
+	}
+
+	var directors []string
+	if item.Kind == "series" {
+		for _, cb := range item.CreatedBy {
+			if cb.Name != "" {
+				directors = append(directors, cb.Name)
+				if len(directors) >= 3 {
+					break
+				}
+			}
+		}
+	} else if item.Credits != nil {
+		for _, cr := range item.Credits.Crew {
+			if cr.Job == "Director" && cr.Name != "" {
+				directors = append(directors, cr.Name)
+				if len(directors) >= 3 {
+					break
+				}
+			}
+		}
+	}
+	if len(directors) > 0 {
+		b.WriteString("\nDirectors: ")
+		b.WriteString(strings.Join(directors, ", "))
+	}
+
+	var cast []string
+	if item.Credits != nil {
+		for _, ca := range item.Credits.Cast {
+			if ca.Name != "" {
+				cast = append(cast, ca.Name)
+				if len(cast) >= 6 {
+					break
+				}
+			}
+		}
+	}
+	if len(cast) > 0 {
+		b.WriteString("\nCast: ")
+		b.WriteString(strings.Join(cast, ", "))
+	}
+
+	if ov := strings.TrimSpace(item.Overview); ov != "" {
 		b.WriteString("\n\n# Description\n")
 		b.WriteString(ov)
 	}
