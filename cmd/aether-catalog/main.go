@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/divyam234/aether-catalog/internal/embed"
@@ -20,8 +22,8 @@ import (
 )
 
 const (
-	waveMovies = 400
-	waveTV     = 120
+	waveMovies = 1000
+	waveTV     = 400
 )
 
 type fetchJob struct {
@@ -83,6 +85,8 @@ func runSync(args []string) error {
 	mode := fs.String("mode", "auto", "sync mode: auto | bootstrap | delta | compact")
 	maxDuration := fs.Duration("max-duration", 165*time.Minute, "graceful time budget before flushing progress and exiting (0 = unlimited)")
 	minVotes := fs.Int("min-votes", 5, "minimum TMDB vote_count to include in catalog (trending always included)")
+	minMoviePop := fs.Float64("min-movie-popularity", 1.2, "minimum TMDB export popularity for movies (skips ~90% dead tail; 0 = all)")
+	minTVPop := fs.Float64("min-tv-popularity", 3.0, "minimum TMDB export popularity for TV shows (skips dead tail; 0 = all)")
 	requireOverviewPoster := fs.Bool("require-overview-poster", true, "require non-empty overview and poster URL (trending always included)")
 	changePages := fs.Int("change-pages", 15, "max /changes pages per media kind in delta mode")
 	workers := fs.Int("workers", 20, "concurrent TMDB fetch workers")
@@ -97,7 +101,11 @@ func runSync(args []string) error {
 		return err
 	}
 
-	ctx := context.Background()
+	// Graceful Ctrl+C / SIGTERM handling so partial bootstrap progress is flushed cleanly.
+	sigCtx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSig()
+	baseCtx := context.Background()
+
 	now := time.Now().UTC()
 	today := now.Format("2006-01-02")
 	quarterEpoch := fmt.Sprintf("%d-Q%d", now.Year(), ((int(now.Month())-1)/3)+1)
@@ -144,7 +152,7 @@ func runSync(args []string) error {
 		}
 		if strings.TrimSpace(*tmdbKey) != "" {
 			tmdbClient := tmdb.NewClient(*tmdbKey)
-			if shelves, _, _, err := tmdbClient.FetchShelves(ctx); err == nil {
+			if shelves, _, _, err := tmdbClient.FetchShelves(baseCtx); err == nil {
 				if err := writeJSONAtomic(shelvesPath, shelves); err != nil {
 					return fmt.Errorf("write shelves.json: %w", err)
 				}
@@ -188,7 +196,7 @@ func runSync(args []string) error {
 	embedClient := embed.NewClient(*embedURL, *embedModel, *embedKey)
 
 	// Always fetch fresh trending & upcoming shelves.
-	shelves, trendMovieIDs, trendTVIDs, err := tmdbClient.FetchShelves(ctx)
+	shelves, trendMovieIDs, trendTVIDs, err := tmdbClient.FetchShelves(baseCtx)
 	if err != nil {
 		return fmt.Errorf("fetch shelves: %w", err)
 	}
@@ -205,17 +213,19 @@ func runSync(args []string) error {
 		if len(jobs) == 0 {
 			return nil
 		}
-		fetched, deletedIDs := fetchTMDBItems(ctx, tmdbClient, jobs, *workers, *minVotes, *requireOverviewPoster, alwaysInclude, existingHashes)
-		recs, dims, err := buildRecords(ctx, embedClient, fetched, deletedIDs, *embedBatch, existingHashes)
+		recs, dims, updatedHashes, deletedIDs, err := fetchAndEmbedPipeline(
+			baseCtx, tmdbClient, embedClient, jobs,
+			*workers, *embedBatch, *minVotes, *requireOverviewPoster,
+			alwaysInclude, existingHashes,
+		)
 		if err != nil {
 			return err
 		}
 		if dims > 0 {
 			idx.Dimensions = dims
 		}
-		for _, it := range fetched {
-			doc := embed.BuildMediaDocument(it)
-			existingHashes[it.ID] = embed.DocumentHash(doc)
+		for id, h := range updatedHashes {
+			existingHashes[id] = h
 		}
 		for _, id := range deletedIDs {
 			delete(existingHashes, id)
@@ -259,13 +269,13 @@ func runSync(args []string) error {
 			return fmt.Errorf("process trending batch: %w", err)
 		}
 
-		log.Printf("mode=bootstrap (resume=%v, maxDuration=%s): downloading full TMDB daily ID exports...",
-			resumingBootstrap, *maxDuration)
-		mIDs, err := tmdbClient.DownloadDailyIDExport(ctx, "movie", now, 0)
+		log.Printf("mode=bootstrap (resume=%v, maxDuration=%s, minMoviePop=%.2f, minTVPop=%.2f): downloading TMDB daily ID exports...",
+			resumingBootstrap, *maxDuration, *minMoviePop, *minTVPop)
+		mIDs, err := tmdbClient.DownloadDailyIDExport(baseCtx, "movie", now, *minMoviePop, 0)
 		if err != nil {
 			return fmt.Errorf("movie ID export: %w", err)
 		}
-		tIDs, err := tmdbClient.DownloadDailyIDExport(ctx, "series", now, 0)
+		tIDs, err := tmdbClient.DownloadDailyIDExport(baseCtx, "series", now, *minTVPop, 0)
 		if err != nil {
 			return fmt.Errorf("tv ID export: %w", err)
 		}
@@ -275,11 +285,16 @@ func runSync(args []string) error {
 		bs.TotalTV = len(tIDs)
 		bs.MovieCursor = clampInt(bs.MovieCursor, 0, len(mIDs))
 		bs.TVCursor = clampInt(bs.TVCursor, 0, len(tIDs))
-		log.Printf("export loaded: movies=%d (cursor=%d), tv=%d (cursor=%d)",
+		log.Printf("filtered export loaded: movies=%d (cursor=%d), tv=%d (cursor=%d)",
 			len(mIDs), bs.MovieCursor, len(tIDs), bs.TVCursor)
 
 		waveNum := 0
 		for bs.MovieCursor < len(mIDs) || bs.TVCursor < len(tIDs) {
+			if sigCtx.Err() != nil {
+				log.Printf("received stop signal after %s; flushing %d records cleanly...",
+					time.Since(runStart).Round(time.Second), len(allRecords))
+				break
+			}
 			if *maxDuration > 0 && time.Since(runStart) >= *maxDuration {
 				log.Printf("reached time budget (%s elapsed >= %s); stopping gracefully to flush %d records",
 					time.Since(runStart).Round(time.Second), *maxDuration, len(allRecords))
@@ -312,11 +327,9 @@ func runSync(args []string) error {
 
 			bs.MovieCursor = mEnd
 			bs.TVCursor = tEnd
-			if waveNum%5 == 0 || (bs.MovieCursor >= len(mIDs) && bs.TVCursor >= len(tIDs)) {
-				log.Printf("wave #%d elapsed=%s: movies %d/%d, tv %d/%d, records=%d",
-					waveNum, time.Since(runStart).Round(time.Second),
-					bs.MovieCursor, len(mIDs), bs.TVCursor, len(tIDs), len(allRecords))
-			}
+			log.Printf("wave #%d elapsed=%s: movies %d/%d, tv %d/%d, records=%d",
+				waveNum, time.Since(runStart).Round(time.Second),
+				bs.MovieCursor, len(mIDs), bs.TVCursor, len(tIDs), len(allRecords))
 		}
 
 		bs.Complete = (bs.MovieCursor >= len(mIDs) && bs.TVCursor >= len(tIDs))
@@ -329,11 +342,11 @@ func runSync(args []string) error {
 			startDate = idx.Frames[len(idx.Frames)-1].Date
 		}
 		log.Printf("mode=delta: fetching TMDB changes from %s to %s", startDate, today)
-		mCh, err := tmdbClient.FetchChangedIDs(ctx, "movie", startDate, today, *changePages)
+		mCh, err := tmdbClient.FetchChangedIDs(baseCtx, "movie", startDate, today, *changePages)
 		if err != nil {
 			return fmt.Errorf("movie changes: %w", err)
 		}
-		tCh, err := tmdbClient.FetchChangedIDs(ctx, "series", startDate, today, *changePages)
+		tCh, err := tmdbClient.FetchChangedIDs(baseCtx, "series", startDate, today, *changePages)
 		if err != nil {
 			return fmt.Errorf("tv changes: %w", err)
 		}
@@ -387,44 +400,53 @@ func runSync(args []string) error {
 	return nil
 }
 
-func fetchTMDBItems(
+// fetchAndEmbedPipeline overlaps TMDB metadata fetching with batched /v1/embeddings calls
+// so CPU/GPU embedding runs concurrently with HTTP requests.
+func fetchAndEmbedPipeline(
 	ctx context.Context,
-	client *tmdb.Client,
+	tmdbClient *tmdb.Client,
+	embedClient *embed.Client,
 	jobs []fetchJob,
 	workers int,
+	embedBatch int,
 	minVotes int,
 	requireOverviewPoster bool,
 	alwaysInclude map[string]bool,
 	existingHashes map[string]string,
-) ([]format.CatalogItem, []string) {
+) ([]format.Record, int, map[string]string, []string, error) {
 	if workers <= 0 {
 		workers = 1
 	}
+	if embedBatch <= 0 {
+		embedBatch = 32
+	}
+
 	jobCh := make(chan fetchJob, len(jobs))
 	for _, j := range jobs {
 		jobCh <- j
 	}
 	close(jobCh)
 
+	itemCh := make(chan format.CatalogItem, embedBatch*4)
+
 	var (
-		mu         sync.Mutex
-		fetched    []format.CatalogItem
+		delMu      sync.Mutex
 		deletedIDs []string
-		wg         sync.WaitGroup
+		fetchWG    sync.WaitGroup
 	)
 	for w := 0; w < workers; w++ {
-		wg.Add(1)
+		fetchWG.Add(1)
 		go func() {
-			defer wg.Done()
+			defer fetchWG.Done()
 			for j := range jobCh {
-				item, err := client.FetchItem(ctx, j.kind, j.id)
+				item, err := tmdbClient.FetchItem(ctx, j.kind, j.id)
 				if err != nil {
 					if errors.Is(err, tmdb.ErrNotFound) {
 						key := fmt.Sprintf("tmdb:%s:%d", j.kind, j.id)
 						if _, existed := existingHashes[key]; existed {
-							mu.Lock()
+							delMu.Lock()
 							deletedIDs = append(deletedIDs, key)
-							mu.Unlock()
+							delMu.Unlock()
 						}
 					}
 					continue
@@ -438,80 +460,89 @@ func fetchTMDBItems(
 						continue
 					}
 				}
-				mu.Lock()
-				fetched = append(fetched, item)
-				mu.Unlock()
+				itemCh <- item
 			}
 		}()
 	}
-	wg.Wait()
-	return fetched, deletedIDs
-}
 
-func buildRecords(
-	ctx context.Context,
-	embedClient *embed.Client,
-	fetched []format.CatalogItem,
-	deletedIDs []string,
-	embedBatch int,
-	existingHashes map[string]string,
-) ([]format.Record, int, error) {
-	var toEmbed []format.CatalogItem
-	var metaOnly []format.CatalogItem
-	for _, it := range fetched {
-		doc := embed.BuildMediaDocument(it)
-		h := embed.DocumentHash(doc)
-		if prevHash, ok := existingHashes[it.ID]; ok && prevHash == h {
-			metaOnly = append(metaOnly, it)
-		} else {
-			toEmbed = append(toEmbed, it)
-		}
-	}
+	go func() {
+		fetchWG.Wait()
+		close(itemCh)
+	}()
 
-	records := make([]format.Record, 0, len(toEmbed)+len(metaOnly)+len(deletedIDs))
-	dims := 0
-	if embedBatch <= 0 {
-		embedBatch = 32
-	}
-	for start := 0; start < len(toEmbed); start += embedBatch {
-		end := min(len(toEmbed), start+embedBatch)
-		chunk := toEmbed[start:end]
-		inputs := make([]string, len(chunk))
-		for i, it := range chunk {
-			doc := embed.BuildMediaDocument(it)
-			inputs[i] = embed.FormatDocumentForModel(embedClient.Model, it.Title, doc)
+	var (
+		records       []format.Record
+		pendingEmbed  []format.CatalogItem
+		pendingDocs   []string
+		updatedHashes = make(map[string]string)
+		dims          int
+		embedErr      error
+	)
+
+	flushEmbed := func() {
+		if len(pendingEmbed) == 0 || embedErr != nil {
+			pendingEmbed = pendingEmbed[:0]
+			pendingDocs = pendingDocs[:0]
+			return
 		}
-		vecs, err := embedClient.EmbedBatch(ctx, inputs)
+		vecs, err := embedClient.EmbedBatch(ctx, pendingDocs)
 		if err != nil {
-			return nil, dims, fmt.Errorf("embed batch [%d:%d]: %w", start, end, err)
+			embedErr = fmt.Errorf("embed batch (%d items): %w", len(pendingEmbed), err)
+			pendingEmbed = pendingEmbed[:0]
+			pendingDocs = pendingDocs[:0]
+			return
 		}
-		for i, it := range chunk {
+		for i, it := range pendingEmbed {
 			if len(vecs[i]) > 0 {
 				dims = len(vecs[i])
 			}
 			rec, err := format.NewUpsertRecord(it, vecs[i])
 			if err != nil {
-				return nil, dims, err
+				embedErr = err
+				break
 			}
 			records = append(records, rec)
 		}
+		pendingEmbed = pendingEmbed[:0]
+		pendingDocs = pendingDocs[:0]
 	}
 
-	for _, it := range metaOnly {
-		rec, err := format.NewUpsertRecord(it, nil)
-		if err != nil {
-			return nil, dims, err
+	for it := range itemCh {
+		if embedErr != nil {
+			continue // drain channel so fetch workers exit cleanly
 		}
-		records = append(records, rec)
+		doc := embed.BuildMediaDocument(it)
+		h := embed.DocumentHash(doc)
+		updatedHashes[it.ID] = h
+		if prevHash, ok := existingHashes[it.ID]; ok && prevHash == h {
+			rec, err := format.NewUpsertRecord(it, nil)
+			if err != nil {
+				embedErr = err
+				continue
+			}
+			records = append(records, rec)
+			continue
+		}
+		pendingEmbed = append(pendingEmbed, it)
+		pendingDocs = append(pendingDocs, embed.FormatDocumentForModel(embedClient.Model, it.Title, doc))
+		if len(pendingEmbed) >= embedBatch {
+			flushEmbed()
+		}
 	}
+	flushEmbed()
+
+	if embedErr != nil {
+		return nil, dims, nil, nil, embedErr
+	}
+
 	for _, id := range deletedIDs {
 		rec, err := format.NewDeleteRecord(id)
 		if err != nil {
-			return nil, dims, err
+			return nil, dims, nil, nil, err
 		}
 		records = append(records, rec)
 	}
-	return records, dims, nil
+	return records, dims, updatedHashes, deletedIDs, nil
 }
 
 // compactCatalogFile folds all frames in catPath into a single clean base frame

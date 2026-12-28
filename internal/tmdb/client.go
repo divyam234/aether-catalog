@@ -150,8 +150,9 @@ type exportEntry struct {
 }
 
 // DownloadDailyIDExport downloads TMDB's official daily ID export for "movie" or "series",
-// filters out adult entries, sorts by popularity DESC, and returns the top limit IDs.
-func (c *Client) DownloadDailyIDExport(ctx context.Context, kind string, refDate time.Time, limit int) ([]int, error) {
+// filters out adult entries and entries below minPopularity, sorts by popularity DESC,
+// and returns up to limit IDs (0 = all matching).
+func (c *Client) DownloadDailyIDExport(ctx context.Context, kind string, refDate time.Time, minPopularity float64, limit int) ([]int, error) {
 	prefix := "movie_ids"
 	if kind == "series" {
 		prefix = "tv_series_ids"
@@ -197,7 +198,7 @@ func (c *Client) DownloadDailyIDExport(ctx context.Context, kind string, refDate
 		if err := json.Unmarshal(sc.Bytes(), &e); err != nil {
 			continue
 		}
-		if e.Adult || e.ID <= 0 {
+		if e.Adult || e.ID <= 0 || (minPopularity > 0 && e.Popularity < minPopularity) {
 			continue
 		}
 		entries = append(entries, e)
