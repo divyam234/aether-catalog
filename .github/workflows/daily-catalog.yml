@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Sync mode (auto, bootstrap, delta, compact)"
+        description: "Sync mode (auto, delta, compact, bootstrap)"
         required: false
         default: "auto"
       min_votes:
@@ -15,9 +15,9 @@ on:
         required: false
         default: "5"
       max_duration:
-        description: "Graceful run time budget before flushing progress (e.g. 165m)"
+        description: "Graceful run time budget before flushing progress (e.g. 35m)"
         required: false
-        default: "165m"
+        default: "35m"
 
 permissions:
   contents: write
@@ -25,7 +25,7 @@ permissions:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -41,23 +41,23 @@ jobs:
         with:
           path: |
             ~/.cache/aether-llama
-          key: llama-embeddinggemma-v1
+          key: llama-embeddinggemma-v2
 
       - name: Install llama-server & embeddinggemma-300M-Q8_0.gguf
         if: github.event.inputs.mode != 'compact' && steps.llama-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           mkdir -p ~/.cache/aether-llama/bin ~/.cache/aether-llama/models
-          LLAMA_URL=$(curl -fsSL https://api.github.com/repos/ggml-org/llama.cpp/releases/latest \
-            | jq -r '.assets[] | select(.name | test("ubuntu-x64\\.tar\\.gz$|ubuntu-x64\\.zip$")) | .browser_download_url' \
-            | head -n1)
-          echo "Downloading llama.cpp from $LLAMA_URL"
-          if [[ "$LLAMA_URL" == *.tar.gz ]]; then
-            curl -fsSL "$LLAMA_URL" | tar -xz -C ~/.cache/aether-llama/bin --strip-components=1
-          else
-            curl -fsSL "$LLAMA_URL" -o /tmp/llama.zip
-            unzip -q /tmp/llama.zip -d ~/.cache/aether-llama/bin
-            rm -f /tmp/llama.zip
+          LLAMA_URL=$(gh api 'repos/ggml-org/llama.cpp/releases?per_page=10' \
+            --jq '[.[].assets[] | select(.name | test("^llama-.*-bin-ubuntu-x64\\.tar\\.gz$")) | .browser_download_url][0]')
+          if [[ -z "$LLAMA_URL" || "$LLAMA_URL" == "null" ]]; then
+            echo "ERROR: could not find llama.cpp ubuntu-x64 release asset" >&2
+            exit 1
           fi
+          echo "Downloading llama.cpp from $LLAMA_URL"
+          curl -fsSL "$LLAMA_URL" | tar -xz -C ~/.cache/aether-llama/bin --strip-components=1
           curl -fsSL \
             "https://huggingface.co/ggml-org/embeddinggemma-300M-GGUF/resolve/main/embeddinggemma-300M-Q8_0.gguf" \
             -o ~/.cache/aether-llama/models/embeddinggemma-300M-Q8_0.gguf
@@ -103,7 +103,7 @@ jobs:
         run: |
           MODE="${{ github.event.inputs.mode || 'auto' }}"
           MIN_VOTES="${{ github.event.inputs.min_votes || '5' }}"
-          MAX_DURATION="${{ github.event.inputs.max_duration || '165m' }}"
+          MAX_DURATION="${{ github.event.inputs.max_duration || '35m' }}"
           go run ./cmd/aether-catalog sync \
             --out ./out \
             --mode "$MODE" \
