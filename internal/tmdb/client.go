@@ -12,25 +12,65 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/divyam234/aether-catalog/internal/format"
 )
 
 type Client struct {
-	APIKey     string
-	BaseURL    string
-	ExportBase string
-	HTTPClient *http.Client
+	APIKey      string
+	BaseURL     string
+	ExportBase  string
+	HTTPClient  *http.Client
+	minInterval time.Duration
+	rateMu      sync.Mutex
+	nextAllowed time.Time
 }
 
 func NewClient(apiKey string) *Client {
 	return &Client{
-		APIKey:     strings.TrimSpace(apiKey),
-		BaseURL:    "https://api.themoviedb.org/3",
-		ExportBase: "https://files.tmdb.org/p/exports",
-		HTTPClient: &http.Client{Timeout: 30 * time.Second},
+		APIKey:      strings.TrimSpace(apiKey),
+		BaseURL:     "https://api.themoviedb.org/3",
+		ExportBase:  "https://files.tmdb.org/p/exports",
+		HTTPClient:  &http.Client{Timeout: 30 * time.Second},
+		minInterval: time.Second / 35, // ~35 req/s, safely below TMDB's ~40 req/s ceiling
 	}
+}
+
+func (c *Client) waitRateLimit(ctx context.Context) error {
+	if c.minInterval <= 0 {
+		return nil
+	}
+	c.rateMu.Lock()
+	now := time.Now()
+	if c.nextAllowed.Before(now) {
+		c.nextAllowed = now
+	}
+	wait := c.nextAllowed.Sub(now)
+	c.nextAllowed = c.nextAllowed.Add(c.minInterval)
+	c.rateMu.Unlock()
+
+	if wait <= 0 {
+		return nil
+	}
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func (c *Client) backoffAll(d time.Duration) {
+	c.rateMu.Lock()
+	until := time.Now().Add(d)
+	if until.After(c.nextAllowed) {
+		c.nextAllowed = until
+	}
+	c.rateMu.Unlock()
 }
 
 func (c *Client) applyAuth(req *http.Request) {
@@ -54,6 +94,9 @@ func (c *Client) doJSON(ctx context.Context, path string, query url.Values, out 
 
 	var lastErr error
 	for attempt := 0; attempt < 4; attempt++ {
+		if err := c.waitRateLimit(ctx); err != nil {
+			return err
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
 			return err
@@ -77,6 +120,7 @@ func (c *Client) doJSON(ctx context.Context, path string, query url.Values, out 
 					wait = time.Duration(secs) * time.Second
 				}
 			}
+			c.backoffAll(wait)
 			time.Sleep(wait)
 			lastErr = fmt.Errorf("tmdb 429 rate limited on %s", path)
 			continue
