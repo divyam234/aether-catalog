@@ -22,6 +22,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: catalog-live-sync
+  cancel-in-progress: false
+
 jobs:
   sync:
     runs-on: ubuntu-latest
@@ -31,7 +35,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26"
+          go-version-file: go.mod
           cache: true
 
       - name: Cache llama.cpp & embeddinggemma-300m
@@ -92,9 +96,13 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           mkdir -p out
           if gh release view catalog-live >/dev/null 2>&1; then
-            gh release download catalog-live -p "aether-catalog.zst" -p "index.json" -D out --clobber || true
+            HAS_INDEX=$(gh release view catalog-live --json assets --jq '[.assets[].name] | index("index.json") != null')
+            if [[ "$HAS_INDEX" == "true" ]]; then
+              gh release download catalog-live -p "aether-catalog.zst" -p "index.json" -D out --clobber
+            fi
           fi
 
       - name: Run aether-catalog sync & verify
