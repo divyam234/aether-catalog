@@ -22,8 +22,8 @@ const (
 	DefaultModel       = "embeddinggemma-300m"
 )
 
-// BuildMediaDocument matches divyam234/aether/internal/embeddings.BuildMediaDocument
-// verbatim (omitting raw numeric rating so rating-only updates don't force re-embedding).
+// BuildMediaDocument builds the structured semantic embedding document from a
+// CatalogItem (omitting ratings/votes/images so metadata-only churn doesn't re-embed).
 func BuildMediaDocument(item format.CatalogItem) string {
 	var b strings.Builder
 	kindLabel := "Movie"
@@ -129,6 +129,57 @@ func BuildMediaDocument(item format.CatalogItem) string {
 	if len(cast) > 0 {
 		b.WriteString("\nCast: ")
 		b.WriteString(strings.Join(cast, ", "))
+	}
+
+	if item.BelongsToCollection != nil && strings.TrimSpace(item.BelongsToCollection.Name) != "" {
+		b.WriteString("\nCollection: ")
+		b.WriteString(strings.TrimSpace(item.BelongsToCollection.Name))
+	}
+
+	var languages []string
+	for _, l := range item.SpokenLanguages {
+		name := strings.TrimSpace(l.EnglishName)
+		if name == "" {
+			name = strings.TrimSpace(l.Name)
+		}
+		if name != "" {
+			languages = append(languages, name)
+		}
+	}
+	if len(languages) > 0 {
+		b.WriteString("\nLanguages: ")
+		b.WriteString(strings.Join(languages, ", "))
+	} else if lang := strings.TrimSpace(item.OriginalLanguage); lang != "" {
+		b.WriteString("\nLanguages: ")
+		b.WriteString(lang)
+	}
+
+	var countries []string
+	for _, c := range item.ProductionCountries {
+		if name := strings.TrimSpace(c.Name); name != "" {
+			countries = append(countries, name)
+		}
+	}
+	if len(countries) > 0 {
+		b.WriteString("\nCountries: ")
+		b.WriteString(strings.Join(countries, ", "))
+	} else if len(item.OriginCountry) > 0 {
+		b.WriteString("\nCountries: ")
+		b.WriteString(strings.Join(item.OriginCountry, ", "))
+	}
+
+	var keywords []string
+	for _, kw := range item.Keywords {
+		if name := strings.TrimSpace(kw.Name); name != "" {
+			keywords = append(keywords, name)
+			if len(keywords) >= 20 {
+				break
+			}
+		}
+	}
+	if len(keywords) > 0 {
+		b.WriteString("\nKeywords: ")
+		b.WriteString(strings.Join(keywords, ", "))
 	}
 
 	if ov := strings.TrimSpace(item.Overview); ov != "" {
