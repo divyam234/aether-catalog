@@ -154,7 +154,7 @@ func runSync(args []string) error {
 		if strings.TrimSpace(*tmdbKey) != "" {
 			tmdbClient := tmdb.NewClient(*tmdbKey)
 			if shelves, _, _, err := tmdbClient.FetchShelves(baseCtx); err == nil {
-				if err := writeJSONAtomic(shelvesPath, shelves); err != nil {
+				if err := writeJSONMinifiedAtomic(shelvesPath, shelves); err != nil {
 					return fmt.Errorf("write shelves.json: %w", err)
 				}
 			}
@@ -367,9 +367,15 @@ func runSync(args []string) error {
 			bs.MovieCursor, len(mIDs), bs.TVCursor, len(tIDs), bs.Complete, totalFlushedRecords+len(allRecords))
 
 	case "delta":
+		earliest := now.AddDate(0, 0, -13).Format("2006-01-02")
 		startDate := now.AddDate(0, 0, -2).Format("2006-01-02")
 		if idx != nil && len(idx.Frames) > 0 && idx.Frames[len(idx.Frames)-1].Date != "" {
-			startDate = idx.Frames[len(idx.Frames)-1].Date
+			candidate := idx.Frames[len(idx.Frames)-1].Date
+			if candidate > earliest {
+				startDate = candidate
+			} else {
+				startDate = earliest
+			}
 		}
 		log.Printf("mode=delta: fetching TMDB changes from %s to %s", startDate, today)
 		mCh, err := tmdbClient.FetchChangedIDs(baseCtx, "movie", startDate, today, *changePages)
