@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"sort"
@@ -483,36 +484,60 @@ func (c *Client) FetchShelves(ctx context.Context) (*format.Shelves, []int, []in
 		TotalPages int         `json:"total_pages"`
 	}
 
+	const (
+		ensureTopN   = 60
+		maxListPages = 500 // TMDB API hard cap (10,000 items/shelf)
+		shelfWorkers = 20
+	)
+
+	sem := make(chan struct{}, shelfWorkers)
 	fetchList := func(path string, maxPages int) ([]shelfItem, error) {
+		var first listResp
+		if err := c.doJSON(ctx, path, url.Values{"page": {"1"}}, &first); err != nil {
+			return nil, err
+		}
+		totalPages := first.TotalPages
+		if totalPages < 1 {
+			totalPages = 1
+		}
+		if maxPages > 0 && totalPages > maxPages {
+			totalPages = maxPages
+		}
+
+		pages := make([][]shelfItem, totalPages)
+		pages[0] = first.Results
+
+		if totalPages > 1 {
+			var wg sync.WaitGroup
+			for p := 2; p <= totalPages; p++ {
+				wg.Add(1)
+				go func(page int) {
+					defer wg.Done()
+					sem <- struct{}{}
+					defer func() { <-sem }()
+					var res listResp
+					q := url.Values{"page": {strconv.Itoa(page)}}
+					if err := c.doJSON(ctx, path, q, &res); err == nil {
+						pages[page-1] = res.Results
+					}
+				}(p)
+			}
+			wg.Wait()
+		}
+
 		var items []shelfItem
 		seen := make(map[int]bool)
-		for page := 1; page <= maxPages; page++ {
-			var res listResp
-			q := url.Values{"page": {strconv.Itoa(page)}}
-			if err := c.doJSON(ctx, path, q, &res); err != nil {
-				if page == 1 {
-					return nil, err
-				}
-				break
-			}
-			for _, r := range res.Results {
+		for _, pageItems := range pages {
+			for _, r := range pageItems {
 				if r.ID <= 0 || seen[r.ID] {
 					continue
 				}
 				seen[r.ID] = true
 				items = append(items, r)
 			}
-			if page >= res.TotalPages || len(res.Results) == 0 {
-				break
-			}
 		}
 		return items, nil
 	}
-
-	const (
-		ensureTopN   = 60
-		maxListPages = 500 // TMDB API hard cap (10,000 items/shelf)
-	)
 
 	type shelfSpec struct {
 		key      string
@@ -535,6 +560,27 @@ func (c *Client) FetchShelves(ctx context.Context) (*format.Shelves, []int, []in
 		{key: "on_the_air:series", path: "/tv/on_the_air", kind: "series", maxPages: maxListPages},
 		{key: "airing_today:series", path: "/tv/airing_today", kind: "series", maxPages: maxListPages},
 	}
+
+	type shelfResult struct {
+		items []shelfItem
+		err   error
+	}
+	results := make([]shelfResult, len(specs))
+	var shelfWG sync.WaitGroup
+	for i, sp := range specs {
+		shelfWG.Add(1)
+		go func(idx int, spec shelfSpec) {
+			defer shelfWG.Done()
+			items, err := fetchList(spec.path, spec.maxPages)
+			results[idx] = shelfResult{items: items, err: err}
+			if err != nil {
+				log.Printf("shelf %s failed: %v", spec.key, err)
+			} else {
+				log.Printf("shelf %s fetched: %d items", spec.key, len(items))
+			}
+		}(i, sp)
+	}
+	shelfWG.Wait()
 
 	var (
 		movieIDs []int
@@ -559,19 +605,19 @@ func (c *Client) FetchShelves(ctx context.Context) (*format.Shelves, []int, []in
 		}
 	}
 
-	for _, sp := range specs {
-		items, err := fetchList(sp.path, sp.maxPages)
-		if err != nil {
+	for i, sp := range specs {
+		res := results[i]
+		if res.err != nil {
 			if sp.required {
-				return nil, nil, nil, fmt.Errorf("fetch shelf %s: %w", sp.key, err)
+				return nil, nil, nil, fmt.Errorf("fetch shelf %s: %w", sp.key, res.err)
 			}
 			continue
 		}
-		ids := make([]string, 0, len(items))
-		for i, r := range items {
+		ids := make([]string, 0, len(res.items))
+		for j, r := range res.items {
 			fullID := fmt.Sprintf("tmdb:%s:%d", sp.kind, r.ID)
 			ids = append(ids, fullID)
-			if i < ensureTopN {
+			if j < ensureTopN {
 				addPriority(sp.kind, r.ID)
 			}
 			if sp.calendar && r.ReleaseDate != "" {

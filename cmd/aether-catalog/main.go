@@ -196,10 +196,13 @@ func runSync(args []string) error {
 	embedClient := embed.NewClient(*embedURL, *embedModel, *embedKey)
 
 	// Always fetch fresh trending & upcoming shelves.
+	log.Printf("starting sync (mode=%s, workers=%d, embed_batch=%d): fetching live TMDB shelves...", effectiveMode, *workers, *embedBatch)
 	shelves, trendMovieIDs, trendTVIDs, err := tmdbClient.FetchShelves(baseCtx)
 	if err != nil {
 		return fmt.Errorf("fetch shelves: %w", err)
 	}
+	log.Printf("shelves ready in %s: %d shelves, %d priority movies, %d priority tv, %d calendar slots",
+		time.Since(runStart).Round(time.Second), len(shelves.Shelves), len(trendMovieIDs), len(trendTVIDs), len(shelves.Calendar))
 	alwaysInclude := make(map[string]bool)
 	for _, id := range trendMovieIDs {
 		alwaysInclude[fmt.Sprintf("tmdb:movie:%d", id)] = true
