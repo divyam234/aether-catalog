@@ -36,7 +36,7 @@ func main() {
 	log.SetPrefix("[aether-catalog] ")
 
 	if len(os.Args) < 2 {
-		fmt.Fprintf(os.Stderr, "usage: aether-catalog <sync|import-csv|verify> [flags]\n")
+	fmt.Fprintf(os.Stderr, "usage: aether-catalog <sync|verify> [flags]\n")
 		os.Exit(2)
 	}
 
@@ -45,16 +45,12 @@ func main() {
 		if err := runSync(os.Args[2:]); err != nil {
 			log.Fatalf("sync failed: %v", err)
 		}
-	case "import-csv":
-		if err := runImportCSV(os.Args[2:]); err != nil {
-			log.Fatalf("import-csv failed: %v", err)
-		}
 	case "verify":
 		if err := runVerify(os.Args[2:]); err != nil {
 			log.Fatalf("verify failed: %v", err)
 		}
 	default:
-		fmt.Fprintf(os.Stderr, "unknown command %q (want sync, import-csv, or verify)\n", os.Args[1])
+		fmt.Fprintf(os.Stderr, "unknown command %q (want sync or verify)\n", os.Args[1])
 		os.Exit(2)
 	}
 }
