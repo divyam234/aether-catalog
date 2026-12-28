@@ -292,49 +292,15 @@ func (c *Client) FetchItem(ctx context.Context, kind string, tmdbID int) (format
 }
 
 func (c *Client) fetchMovie(ctx context.Context, id int) (format.CatalogItem, error) {
-	var d struct {
-		ID            int     `json:"id"`
-		Title         string  `json:"title"`
-		OriginalTitle string  `json:"original_title"`
-		Overview      string  `json:"overview"`
-		Tagline       string  `json:"tagline"`
-		ReleaseDate   string  `json:"release_date"`
-		PosterPath    string  `json:"poster_path"`
-		BackdropPath  string  `json:"backdrop_path"`
-		VoteAverage   float64 `json:"vote_average"`
-		VoteCount     int32   `json:"vote_count"`
-		Adult         bool    `json:"adult"`
-		Genres        []struct {
-			Name string `json:"name"`
-		} `json:"genres"`
-		ProductionCompanies []struct {
-			Name string `json:"name"`
-		} `json:"production_companies"`
-		ExternalIDs struct {
-			IMDBID string `json:"imdb_id"`
-		} `json:"external_ids"`
-		Credits struct {
-			Cast []struct {
-				Name string `json:"name"`
-			} `json:"cast"`
-			Crew []struct {
-				Name string `json:"name"`
-				Job  string `json:"job"`
-			} `json:"crew"`
-		} `json:"credits"`
-		ReleaseDates struct {
-			Results []struct {
-				ISO31661     string `json:"iso_3166_1"`
-				ReleaseDates []struct {
-					Certification string `json:"certification"`
-				} `json:"release_dates"`
-			} `json:"results"`
-		} `json:"release_dates"`
-	}
 	q := url.Values{"append_to_response": {"credits,external_ids,keywords,videos,release_dates,images"}}
 	rawBody, err := c.doRawJSON(ctx, fmt.Sprintf("/movie/%d", id), q)
 	if err != nil {
 		return format.CatalogItem{}, err
+	}
+	var d struct {
+		ID    int    `json:"id"`
+		Title string `json:"title"`
+		Adult bool   `json:"adult"`
 	}
 	if err := json.Unmarshal(rawBody, &d); err != nil {
 		return format.CatalogItem{}, err
@@ -342,107 +308,23 @@ func (c *Client) fetchMovie(ctx context.Context, id int) (format.CatalogItem, er
 	if d.Adult || strings.TrimSpace(d.Title) == "" {
 		return format.CatalogItem{}, ErrNotFound
 	}
-	var directors []string
-	for _, cr := range d.Credits.Crew {
-		if cr.Job == "Director" && cr.Name != "" {
-			directors = append(directors, cr.Name)
-			if len(directors) >= 3 {
-				break
-			}
-		}
-	}
-	var cast []string
-	for _, ca := range d.Credits.Cast {
-		if ca.Name != "" {
-			cast = append(cast, ca.Name)
-			if len(cast) >= 6 {
-				break
-			}
-		}
-	}
-	genres := make([]string, 0, len(d.Genres))
-	for _, g := range d.Genres {
-		if g.Name != "" {
-			genres = append(genres, g.Name)
-		}
-	}
-	studios := make([]string, 0, 3)
-	for _, s := range d.ProductionCompanies {
-		if s.Name != "" {
-			studios = append(studios, s.Name)
-			if len(studios) >= 3 {
-				break
-			}
-		}
-	}
-	ext := map[string]string{"tmdb": strconv.Itoa(d.ID)}
-	if d.ExternalIDs.IMDBID != "" {
-		ext["imdb"] = d.ExternalIDs.IMDBID
-	}
 	return format.CatalogItem{
-		ID:            fmt.Sprintf("tmdb:movie:%d", d.ID),
-		Kind:          "movie",
-		Title:         d.Title,
-		OriginalTitle: d.OriginalTitle,
-		Overview:      d.Overview,
-		Tagline:       d.Tagline,
-		Year:          parseYear(d.ReleaseDate),
-		Genres:        genres,
-		Studios:       studios,
-		Directors:     directors,
-		Cast:          cast,
-		Poster:        d.PosterPath,
-		Backdrop:      d.BackdropPath,
-		ExternalIDs:   ext,
-		Rating:        d.VoteAverage,
-		Votes:         d.VoteCount,
-		ContentRating: extractMovieCertification(d.ReleaseDates.Results),
-		Raw:           compactRawJSON(rawBody),
+		ID:   fmt.Sprintf("tmdb:movie:%d", d.ID),
+		Kind: "movie",
+		Raw:  compactRawJSON(rawBody),
 	}, nil
 }
 
 func (c *Client) fetchTV(ctx context.Context, id int) (format.CatalogItem, error) {
-	var d struct {
-		ID           int     `json:"id"`
-		Name         string  `json:"name"`
-		OriginalName string  `json:"original_name"`
-		Overview     string  `json:"overview"`
-		Tagline      string  `json:"tagline"`
-		FirstAirDate string  `json:"first_air_date"`
-		PosterPath   string  `json:"poster_path"`
-		BackdropPath string  `json:"backdrop_path"`
-		VoteAverage  float64 `json:"vote_average"`
-		VoteCount    int32   `json:"vote_count"`
-		Adult        bool    `json:"adult"`
-		Genres       []struct {
-			Name string `json:"name"`
-		} `json:"genres"`
-		Networks []struct {
-			Name string `json:"name"`
-		} `json:"networks"`
-		CreatedBy []struct {
-			Name string `json:"name"`
-		} `json:"created_by"`
-		ExternalIDs struct {
-			IMDBID string `json:"imdb_id"`
-			TVDBID int    `json:"tvdb_id"`
-		} `json:"external_ids"`
-		Credits struct {
-			Cast []struct {
-				Name string `json:"name"`
-			} `json:"cast"`
-		} `json:"credits"`
-		ContentRatings struct {
-			Results []struct {
-				ISO31661 string `json:"iso_3166_1"`
-				Rating   string `json:"rating"`
-			} `json:"results"`
-		} `json:"content_ratings"`
-	}
 	q := url.Values{"append_to_response": {"credits,external_ids,keywords,videos,content_ratings,images"}}
 	rawBody, err := c.doRawJSON(ctx, fmt.Sprintf("/tv/%d", id), q)
 	if err != nil {
 		return format.CatalogItem{}, err
+	}
+	var d struct {
+		ID    int    `json:"id"`
+		Name  string `json:"name"`
+		Adult bool   `json:"adult"`
 	}
 	if err := json.Unmarshal(rawBody, &d); err != nil {
 		return format.CatalogItem{}, err
@@ -450,65 +332,10 @@ func (c *Client) fetchTV(ctx context.Context, id int) (format.CatalogItem, error
 	if d.Adult || strings.TrimSpace(d.Name) == "" {
 		return format.CatalogItem{}, ErrNotFound
 	}
-	var directors []string
-	for _, cb := range d.CreatedBy {
-		if cb.Name != "" {
-			directors = append(directors, cb.Name)
-			if len(directors) >= 3 {
-				break
-			}
-		}
-	}
-	var cast []string
-	for _, ca := range d.Credits.Cast {
-		if ca.Name != "" {
-			cast = append(cast, ca.Name)
-			if len(cast) >= 6 {
-				break
-			}
-		}
-	}
-	genres := make([]string, 0, len(d.Genres))
-	for _, g := range d.Genres {
-		if g.Name != "" {
-			genres = append(genres, g.Name)
-		}
-	}
-	studios := make([]string, 0, 3)
-	for _, n := range d.Networks {
-		if n.Name != "" {
-			studios = append(studios, n.Name)
-			if len(studios) >= 3 {
-				break
-			}
-		}
-	}
-	ext := map[string]string{"tmdb": strconv.Itoa(d.ID)}
-	if d.ExternalIDs.IMDBID != "" {
-		ext["imdb"] = d.ExternalIDs.IMDBID
-	}
-	if d.ExternalIDs.TVDBID > 0 {
-		ext["tvdb"] = strconv.Itoa(d.ExternalIDs.TVDBID)
-	}
 	return format.CatalogItem{
-		ID:            fmt.Sprintf("tmdb:series:%d", d.ID),
-		Kind:          "series",
-		Title:         d.Name,
-		OriginalTitle: d.OriginalName,
-		Overview:      d.Overview,
-		Tagline:       d.Tagline,
-		Year:          parseYear(d.FirstAirDate),
-		Genres:        genres,
-		Studios:       studios,
-		Directors:     directors,
-		Cast:          cast,
-		Poster:        d.PosterPath,
-		Backdrop:      d.BackdropPath,
-		ExternalIDs:   ext,
-		Rating:        d.VoteAverage,
-		Votes:         d.VoteCount,
-		ContentRating: extractTVCertification(d.ContentRatings.Results),
-		Raw:           compactRawJSON(rawBody),
+		ID:   fmt.Sprintf("tmdb:series:%d", d.ID),
+		Kind: "series",
+		Raw:  compactRawJSON(rawBody),
 	}, nil
 }
 
@@ -643,57 +470,3 @@ func (c *Client) FetchShelves(ctx context.Context) (*format.Shelves, []int, []in
 	return out, movieIDs, tvIDs, nil
 }
 
-func parseYear(dateStr string) int32 {
-	if len(dateStr) < 4 {
-		return 0
-	}
-	y, err := strconv.Atoi(dateStr[:4])
-	if err != nil {
-		return 0
-	}
-	return int32(y)
-}
-
-func extractMovieCertification(results []struct {
-	ISO31661     string `json:"iso_3166_1"`
-	ReleaseDates []struct {
-		Certification string `json:"certification"`
-	} `json:"release_dates"`
-}) string {
-	var fallback string
-	for _, r := range results {
-		for _, rd := range r.ReleaseDates {
-			cert := strings.TrimSpace(rd.Certification)
-			if cert == "" {
-				continue
-			}
-			if r.ISO31661 == "US" {
-				return cert
-			}
-			if fallback == "" {
-				fallback = cert
-			}
-		}
-	}
-	return fallback
-}
-
-func extractTVCertification(results []struct {
-	ISO31661 string `json:"iso_3166_1"`
-	Rating   string `json:"rating"`
-}) string {
-	var fallback string
-	for _, r := range results {
-		cert := strings.TrimSpace(r.Rating)
-		if cert == "" {
-			continue
-		}
-		if r.ISO31661 == "US" {
-			return cert
-		}
-		if fallback == "" {
-			fallback = cert
-		}
-	}
-	return fallback
-}

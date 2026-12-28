@@ -453,10 +453,11 @@ func fetchAndEmbedPipeline(
 				}
 				_, alreadyIndexed := existingHashes[item.ID]
 				if !alwaysInclude[item.ID] && !alreadyIndexed {
-					if int(item.Votes) < minVotes {
+					s := item.ParseSummary()
+					if int(s.Votes) < minVotes {
 						continue
 					}
-					if requireOverviewPoster && (strings.TrimSpace(item.Overview) == "" || strings.TrimSpace(item.Poster) == "") {
+					if requireOverviewPoster && (strings.TrimSpace(s.Overview) == "" || strings.TrimSpace(s.Poster) == "") {
 						continue
 					}
 				}
@@ -524,7 +525,7 @@ func fetchAndEmbedPipeline(
 			continue
 		}
 		pendingEmbed = append(pendingEmbed, it)
-		pendingDocs = append(pendingDocs, embed.FormatDocumentForModel(embedClient.Model, it.Title, doc))
+		pendingDocs = append(pendingDocs, embed.FormatDocumentForModel(embedClient.Model, it.ParseSummary().Title, doc))
 		if len(pendingEmbed) >= embedBatch {
 			flushEmbed()
 		}

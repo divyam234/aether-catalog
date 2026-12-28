@@ -11,13 +11,15 @@ import (
 	"io"
 	"math"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
 )
 
 const (
-	FormatVersion = 1
+	FormatVersion = 2
 
 	OpUpsertItem uint8 = 1
 	OpDeleteItem uint8 = 2
@@ -78,25 +80,137 @@ type CalendarSlot struct {
 }
 
 // CatalogItem is the JSON metadata payload for OpUpsertItem.
+// It stores the canonical ID, media kind, and the full compacted TMDB API payload.
 type CatalogItem struct {
-	ID            string            `json:"id"`
-	Kind          string            `json:"kind"` // "movie" | "series"
-	Title         string            `json:"title"`
-	OriginalTitle string            `json:"original_title,omitempty"`
-	Overview      string            `json:"overview,omitempty"`
-	Tagline       string            `json:"tagline,omitempty"`
-	Year          int32             `json:"year,omitempty"`
-	Genres        []string          `json:"genres,omitempty"`
-	Studios       []string          `json:"studios,omitempty"`
-	Directors     []string          `json:"directors,omitempty"`
-	Cast          []string          `json:"cast,omitempty"`
-	Poster        string            `json:"poster,omitempty"`
-	Backdrop      string            `json:"backdrop,omitempty"`
-	ExternalIDs   map[string]string `json:"ext,omitempty"`
-	Rating        float64           `json:"rating,omitempty"`
-	Votes         int32             `json:"votes,omitempty"`
-	ContentRating string            `json:"content_rating,omitempty"`
-	Raw           json.RawMessage   `json:"raw,omitempty"`
+	ID   string          `json:"id"`
+	Kind string          `json:"kind"` // "movie" | "series"
+	Raw  json.RawMessage `json:"raw"`
+}
+
+// ParsedSummary holds in-memory fields extracted from CatalogItem.Raw for
+// filtering and semantic embedding document construction.
+type ParsedSummary struct {
+	Title         string
+	OriginalTitle string
+	Overview      string
+	Tagline       string
+	Year          int32
+	Genres        []string
+	Studios       []string
+	Directors     []string
+	Cast          []string
+	Poster        string
+	Votes         int32
+}
+
+// ParseSummary extracts normalized fields from the raw TMDB JSON payload.
+func (c CatalogItem) ParseSummary() ParsedSummary {
+	if len(c.Raw) == 0 {
+		return ParsedSummary{}
+	}
+	var d struct {
+		Title         string `json:"title"`
+		OriginalTitle string `json:"original_title"`
+		Name          string `json:"name"`
+		OriginalName  string `json:"original_name"`
+		Overview      string `json:"overview"`
+		Tagline       string `json:"tagline"`
+		ReleaseDate   string `json:"release_date"`
+		FirstAirDate  string `json:"first_air_date"`
+		PosterPath    string `json:"poster_path"`
+		VoteCount     int32  `json:"vote_count"`
+		Genres        []struct {
+			Name string `json:"name"`
+		} `json:"genres"`
+		ProductionCompanies []struct {
+			Name string `json:"name"`
+		} `json:"production_companies"`
+		Networks []struct {
+			Name string `json:"name"`
+		} `json:"networks"`
+		CreatedBy []struct {
+			Name string `json:"name"`
+		} `json:"created_by"`
+		Credits struct {
+			Cast []struct {
+				Name string `json:"name"`
+			} `json:"cast"`
+			Crew []struct {
+				Name string `json:"name"`
+				Job  string `json:"job"`
+			} `json:"crew"`
+		} `json:"credits"`
+	}
+	if err := json.Unmarshal(c.Raw, &d); err != nil {
+		return ParsedSummary{}
+	}
+
+	s := ParsedSummary{
+		Title:         d.Title,
+		OriginalTitle: d.OriginalTitle,
+		Overview:      d.Overview,
+		Tagline:       d.Tagline,
+		Poster:        d.PosterPath,
+		Votes:         d.VoteCount,
+	}
+	dateStr := d.ReleaseDate
+	if c.Kind == "series" {
+		s.Title = d.Name
+		s.OriginalTitle = d.OriginalName
+		dateStr = d.FirstAirDate
+		for _, cb := range d.CreatedBy {
+			if cb.Name != "" {
+				s.Directors = append(s.Directors, cb.Name)
+				if len(s.Directors) >= 3 {
+					break
+				}
+			}
+		}
+		for _, n := range d.Networks {
+			if n.Name != "" {
+				s.Studios = append(s.Studios, n.Name)
+				if len(s.Studios) >= 3 {
+					break
+				}
+			}
+		}
+	} else {
+		for _, cr := range d.Credits.Crew {
+			if cr.Job == "Director" && cr.Name != "" {
+				s.Directors = append(s.Directors, cr.Name)
+				if len(s.Directors) >= 3 {
+					break
+				}
+			}
+		}
+		for _, pc := range d.ProductionCompanies {
+			if pc.Name != "" {
+				s.Studios = append(s.Studios, pc.Name)
+				if len(s.Studios) >= 3 {
+					break
+				}
+			}
+		}
+	}
+	if len(dateStr) >= 4 {
+		if y, err := strconv.Atoi(strings.TrimSpace(dateStr[:4])); err == nil {
+			s.Year = int32(y)
+		}
+	}
+	for _, g := range d.Genres {
+		if g.Name != "" {
+			s.Genres = append(s.Genres, g.Name)
+		}
+	}
+	for _, ca := range d.Credits.Cast {
+		if ca.Name != "" {
+			s.Cast = append(s.Cast, ca.Name)
+			if len(s.Cast) >= 6 {
+				break
+			}
+		}
+	}
+	return s
 }
 
 // DeleteItem is the JSON metadata payload for OpDeleteItem.

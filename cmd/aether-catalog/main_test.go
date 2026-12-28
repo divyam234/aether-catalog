@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -28,24 +29,17 @@ func TestCompactCatalogFilePreservesVectorsAndDropsDeletes(t *testing.T) {
 	}
 
 	r1, err := format.NewUpsertRecord(format.CatalogItem{
-		ID:       "tmdb:movie:1",
-		Kind:     "movie",
-		Title:    "Keep Me",
-		Overview: "Original overview",
-		Poster:   "https://image.tmdb.org/t/p/w500/a.jpg",
-		Rating:   7.5,
-		Votes:    100,
+		ID:   "tmdb:movie:1",
+		Kind: "movie",
+		Raw:  json.RawMessage(`{"id":1,"title":"Keep Me","overview":"Original overview","poster_path":"/a.jpg","vote_average":7.5,"vote_count":100}`),
 	}, []float32{0.5, -0.5, 0.5, 0.5})
 	if err != nil {
 		t.Fatal(err)
 	}
 	r2, err := format.NewUpsertRecord(format.CatalogItem{
-		ID:       "tmdb:movie:2",
-		Kind:     "movie",
-		Title:    "Delete Me",
-		Overview: "Will be deleted",
-		Poster:   "https://image.tmdb.org/t/p/w500/b.jpg",
-		Votes:    20,
+		ID:   "tmdb:movie:2",
+		Kind: "movie",
+		Raw:  json.RawMessage(`{"id":2,"title":"Delete Me","overview":"Will be deleted","poster_path":"/b.jpg","vote_count":20}`),
 	}, []float32{1, 0, 0, 0})
 	if err != nil {
 		t.Fatal(err)
@@ -56,13 +50,9 @@ func TestCompactCatalogFilePreservesVectorsAndDropsDeletes(t *testing.T) {
 
 	// Delta frame: metadata-only update (vec=nil) for movie:1 + delete for movie:2.
 	r1MetaOnly, err := format.NewUpsertRecord(format.CatalogItem{
-		ID:       "tmdb:movie:1",
-		Kind:     "movie",
-		Title:    "Keep Me",
-		Overview: "Original overview",
-		Poster:   "https://image.tmdb.org/t/p/w500/a.jpg",
-		Rating:   8.2,
-		Votes:    250,
+		ID:   "tmdb:movie:1",
+		Kind: "movie",
+		Raw:  json.RawMessage(`{"id":1,"title":"Keep Me","overview":"Original overview","poster_path":"/a.jpg","vote_average":8.2,"vote_count":250}`),
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -111,7 +101,7 @@ func TestCompactCatalogFilePreservesVectorsAndDropsDeletes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if it.ID != "tmdb:movie:1" || it.Votes != 250 || it.Rating != 8.2 {
+	if it.ID != "tmdb:movie:1" || it.ParseSummary().Votes != 250 {
 		t.Fatalf("unexpected compacted item: %+v", it)
 	}
 	if len(got[0].Vector) != 4 || got[0].Vector[0] != 0.5 || got[0].Vector[1] != -0.5 {

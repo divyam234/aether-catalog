@@ -24,6 +24,7 @@ const (
 // BuildMediaDocument matches divyam234/aether/internal/embeddings.BuildMediaDocument
 // verbatim (omitting raw numeric rating so rating-only updates don't force re-embedding).
 func BuildMediaDocument(item format.CatalogItem) string {
+	s := item.ParseSummary()
 	var b strings.Builder
 	kindLabel := "Movie"
 	if item.Kind == "series" {
@@ -32,40 +33,40 @@ func BuildMediaDocument(item format.CatalogItem) string {
 
 	b.WriteString("# Overview\n")
 	b.WriteString("Title: ")
-	b.WriteString(strings.TrimSpace(item.Title))
-	if orig := strings.TrimSpace(item.OriginalTitle); orig != "" && !strings.EqualFold(orig, item.Title) {
+	b.WriteString(strings.TrimSpace(s.Title))
+	if orig := strings.TrimSpace(s.OriginalTitle); orig != "" && !strings.EqualFold(orig, s.Title) {
 		b.WriteString("\nOriginal Title: ")
 		b.WriteString(orig)
 	}
-	if tag := strings.TrimSpace(item.Tagline); tag != "" {
+	if tag := strings.TrimSpace(s.Tagline); tag != "" {
 		b.WriteString("\nTagline: ")
 		b.WriteString(tag)
 	}
 
 	b.WriteString("\n\n# Attributes\nType: ")
 	b.WriteString(kindLabel)
-	if item.Year > 0 {
-		decade := (item.Year / 10) * 10
-		b.WriteString(fmt.Sprintf("\nEra: %d (%ds)", item.Year, decade))
+	if s.Year > 0 {
+		decade := (s.Year / 10) * 10
+		b.WriteString(fmt.Sprintf("\nEra: %d (%ds)", s.Year, decade))
 	}
-	if len(item.Genres) > 0 {
+	if len(s.Genres) > 0 {
 		b.WriteString("\nGenres: ")
-		b.WriteString(strings.Join(item.Genres, ", "))
+		b.WriteString(strings.Join(s.Genres, ", "))
 	}
-	if len(item.Studios) > 0 {
+	if len(s.Studios) > 0 {
 		b.WriteString("\nStudios: ")
-		b.WriteString(strings.Join(item.Studios, ", "))
+		b.WriteString(strings.Join(s.Studios, ", "))
 	}
-	if len(item.Directors) > 0 {
+	if len(s.Directors) > 0 {
 		b.WriteString("\nDirectors: ")
-		b.WriteString(strings.Join(item.Directors, ", "))
+		b.WriteString(strings.Join(s.Directors, ", "))
 	}
-	if len(item.Cast) > 0 {
+	if len(s.Cast) > 0 {
 		b.WriteString("\nCast: ")
-		b.WriteString(strings.Join(item.Cast, ", "))
+		b.WriteString(strings.Join(s.Cast, ", "))
 	}
 
-	if ov := strings.TrimSpace(item.Overview); ov != "" {
+	if ov := strings.TrimSpace(s.Overview); ov != "" {
 		b.WriteString("\n\n# Description\n")
 		b.WriteString(ov)
 	}
