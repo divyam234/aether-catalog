@@ -1,60 +1,43 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Local one-time bootstrap for aether-catalog (runs much faster than CI and
-# avoids heavy CPU runs on GitHub-hosted runners).
+# Local one-time bootstrap for aether-catalog.
+# Can either start a local llama-server (CPU or GPU=vulkan) OR point at a remote
+# llama-server running on another Tailscale node via EMBED_URL.
 #
-# Usage:
-#   TMDB_API_KEY=... ./scripts/bootstrap-local.sh
+# Usage (local):
+#   TMDB_API_KEY=... GPU=vulkan ./scripts/bootstrap-local.sh
+# Usage (remote GPU laptop over Tailscale):
+#   TMDB_API_KEY=... EMBED_URL=http://<tailscale-ip>:8080/v1/embeddings ./scripts/bootstrap-local.sh
+#
 # Optional env vars:
 #   OUT_DIR=./out
 #   MIN_VOTES=5
+#   MIN_MOVIE_POP=1.2
+#   MIN_TV_POP=3.0
 #   MAX_DURATION=0          # 0 = run until complete; or e.g. 60m for checkpointed runs
 #   WORKERS=24
-#   EMBED_URL=http://127.0.0.1:8080/v1/embeddings
+#   GPU=cpu                 # cpu | vulkan (ignored if EMBED_URL is set)
+#   NGL=99                  # GPU layers when GPU=vulkan
 #   PUBLISH=1               # set to 0 to skip uploading to GitHub catalog-live release
 
 OUT_DIR="${OUT_DIR:-./out}"
 MIN_VOTES="${MIN_VOTES:-5}"
+MIN_MOVIE_POP="${MIN_MOVIE_POP:-1.2}"
+MIN_TV_POP="${MIN_TV_POP:-3.0}"
 MAX_DURATION="${MAX_DURATION:-0}"
 WORKERS="${WORKERS:-24}"
+GPU="${GPU:-cpu}"
+NGL="${NGL:-99}"
 PUBLISH="${PUBLISH:-1}"
-CACHE_DIR="${HOME}/.cache/aether-llama"
-MODEL_PATH="${CACHE_DIR}/models/embeddinggemma-300M-Q8_0.gguf"
+EMBED_URL="${EMBED_URL:-}"
 
 if [[ -z "${TMDB_API_KEY:-}" ]]; then
   echo "ERROR: set TMDB_API_KEY before running" >&2
   exit 1
 fi
 
-ARCH="$(uname -m)"
-case "$ARCH" in
-  x86_64|amd64)  LLAMA_PATTERN='^llama-.*-bin-ubuntu-x64\.tar\.gz$' ;;
-  aarch64|arm64) LLAMA_PATTERN='^llama-.*-bin-ubuntu-arm64\.tar\.gz$' ;;
-  *) echo "Unsupported arch: $ARCH" >&2; exit 1 ;;
-esac
-
-mkdir -p "${CACHE_DIR}/bin" "${CACHE_DIR}/models" "$OUT_DIR"
-
-SERVER_BIN="$(find "${CACHE_DIR}/bin" -name llama-server -type f 2>/dev/null | head -n1 || true)"
-if [[ -z "$SERVER_BIN" ]]; then
-  echo "[bootstrap] Downloading llama.cpp (${ARCH})..."
-  LLAMA_URL=$(gh api 'repos/ggml-org/llama.cpp/releases?per_page=10' \
-    --jq "[.[].assets[] | select(.name | test(\"${LLAMA_PATTERN}\")) | .browser_download_url][0]")
-  if [[ -z "$LLAMA_URL" || "$LLAMA_URL" == "null" ]]; then
-    echo "ERROR: could not locate llama.cpp release asset for ${ARCH}" >&2
-    exit 1
-  fi
-  curl -fsSL "$LLAMA_URL" | tar -xz -C "${CACHE_DIR}/bin" --strip-components=1
-  SERVER_BIN="$(find "${CACHE_DIR}/bin" -name llama-server -type f | head -n1)"
-fi
-
-if [[ ! -f "$MODEL_PATH" ]]; then
-  echo "[bootstrap] Downloading embeddinggemma-300M-Q8_0.gguf..."
-  curl -fsSL \
-    "https://huggingface.co/ggml-org/embeddinggemma-300M-GGUF/resolve/main/embeddinggemma-300M-Q8_0.gguf" \
-    -o "$MODEL_PATH"
-fi
+mkdir -p "$OUT_DIR"
 
 LLAMA_PID=""
 cleanup() {
@@ -64,28 +47,22 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if ! curl -fsS http://127.0.0.1:8080/health >/dev/null 2>&1; then
-  echo "[bootstrap] Starting local llama-server on 127.0.0.1:8080..."
-  LIB_DIR="$(dirname "$SERVER_BIN")"
-  LD_LIBRARY_PATH="${LIB_DIR}:${LD_LIBRARY_PATH:-}" "$SERVER_BIN" \
-    --model "$MODEL_PATH" \
-    --embeddings \
-    --pooling mean \
-    --host 127.0.0.1 \
-    --port 8080 \
-    --ctx-size 2048 \
-    --batch-size 2048 \
-    --ubatch-size 2048 \
-    --threads "$(nproc)" \
-    > /tmp/aether-llama-server.log 2>&1 &
-  LLAMA_PID=$!
-  for _ in $(seq 1 60); do
-    if curl -fsS http://127.0.0.1:8080/health >/dev/null 2>&1; then
-      break
-    fi
-    sleep 1
-  done
-  curl -fsS http://127.0.0.1:8080/health >/dev/null
+if [[ -z "$EMBED_URL" ]]; then
+  EMBED_URL="http://127.0.0.1:8080/v1/embeddings"
+  if ! curl -fsS http://127.0.0.1:8080/health >/dev/null 2>&1; then
+    echo "[bootstrap] Starting local llama-server (GPU=${GPU})..."
+    HOST=127.0.0.1 PORT=8080 GPU="$GPU" NGL="$NGL" ./scripts/serve-embed-gpu.sh > /tmp/aether-llama-server.log 2>&1 &
+    LLAMA_PID=$!
+    for _ in $(seq 1 60); do
+      if curl -fsS http://127.0.0.1:8080/health >/dev/null 2>&1; then
+        break
+      fi
+      sleep 1
+    done
+    curl -fsS http://127.0.0.1:8080/health >/dev/null
+  fi
+else
+  echo "[bootstrap] Using remote embedding endpoint: ${EMBED_URL}"
 fi
 
 if [[ ! -f "${OUT_DIR}/index.json" ]] && gh release view catalog-live >/dev/null 2>&1; then
@@ -93,11 +70,14 @@ if [[ ! -f "${OUT_DIR}/index.json" ]] && gh release view catalog-live >/dev/null
   gh release download catalog-live -p "aether-catalog.zst" -p "index.json" -D "$OUT_DIR" --clobber || true
 fi
 
-echo "[bootstrap] Running aether-catalog sync (min_votes=${MIN_VOTES}, max_duration=${MAX_DURATION}, workers=${WORKERS})..."
+echo "[bootstrap] Running aether-catalog sync (min_votes=${MIN_VOTES}, movie_pop>=${MIN_MOVIE_POP}, tv_pop>=${MIN_TV_POP}, max_duration=${MAX_DURATION}, workers=${WORKERS})..."
 go run ./cmd/aether-catalog sync \
   --out "$OUT_DIR" \
   --mode auto \
+  --embed-url "$EMBED_URL" \
   --min-votes "$MIN_VOTES" \
+  --min-movie-popularity "$MIN_MOVIE_POP" \
+  --min-tv-popularity "$MIN_TV_POP" \
   --max-duration "$MAX_DURATION" \
   --require-overview-poster=true \
   --workers "$WORKERS"
