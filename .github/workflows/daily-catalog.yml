@@ -1,0 +1,130 @@
+name: Daily AETHER Catalog Sync
+
+on:
+  schedule:
+    # Runs daily at 08:30 UTC (right after TMDB's 08:00 UTC daily ID export).
+    - cron: "30 8 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Sync mode (auto, bootstrap, delta, compact)"
+        required: false
+        default: "auto"
+      max_movies:
+        description: "Max movies for bootstrap/compact"
+        required: false
+        default: "10000"
+      max_tv:
+        description: "Max TV shows for bootstrap/compact"
+        required: false
+        default: "5000"
+      min_votes:
+        description: "Minimum TMDB vote_count"
+        required: false
+        default: "15"
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: true
+
+      - name: Cache llama.cpp & embeddinggemma-300m
+        id: llama-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/aether-llama
+          key: llama-embeddinggemma-v1
+
+      - name: Install llama-server & embeddinggemma-300M-Q8_0.gguf
+        if: steps.llama-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.cache/aether-llama/bin ~/.cache/aether-llama/models
+          LLAMA_URL=$(curl -fsSL https://api.github.com/repos/ggml-org/llama.cpp/releases/latest \
+            | jq -r '.assets[] | select(.name | test("ubuntu-x64\\.tar\\.gz$|ubuntu-x64\\.zip$")) | .browser_download_url' \
+            | head -n1)
+          echo "Downloading llama.cpp from $LLAMA_URL"
+          if [[ "$LLAMA_URL" == *.tar.gz ]]; then
+            curl -fsSL "$LLAMA_URL" | tar -xz -C ~/.cache/aether-llama/bin --strip-components=1
+          else
+            curl -fsSL "$LLAMA_URL" -o /tmp/llama.zip
+            unzip -q /tmp/llama.zip -d ~/.cache/aether-llama/bin
+            rm -f /tmp/llama.zip
+          fi
+          curl -fsSL \
+            "https://huggingface.co/ggml-org/embeddinggemma-300M-GGUF/resolve/main/embeddinggemma-300M-Q8_0.gguf" \
+            -o ~/.cache/aether-llama/models/embeddinggemma-300M-Q8_0.gguf
+
+      - name: Start local llama-server (embeddinggemma-300m)
+        run: |
+          SERVER_BIN=$(find ~/.cache/aether-llama/bin -name llama-server -type f | head -n1)
+          LIB_DIR=$(dirname "$SERVER_BIN")
+          LD_LIBRARY_PATH="$LIB_DIR:${LD_LIBRARY_PATH:-}" "$SERVER_BIN" \
+            --model ~/.cache/aether-llama/models/embeddinggemma-300M-Q8_0.gguf \
+            --embeddings \
+            --pooling mean \
+            --host 127.0.0.1 \
+            --port 8080 \
+            --ctx-size 2048 \
+            --batch-size 2048 \
+            --ubatch-size 2048 \
+            --threads "$(nproc)" \
+            > /tmp/llama-server.log 2>&1 &
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8080/health >/dev/null 2>&1; then
+              echo "llama-server ready"
+              exit 0
+            fi
+            sleep 1
+          done
+          cat /tmp/llama-server.log
+          exit 1
+
+      - name: Download current catalog-live release assets (if present)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p out
+          if gh release view catalog-live >/dev/null 2>&1; then
+            gh release download catalog-live -p "aether-catalog.zst" -p "index.json" -D out --clobber || true
+          fi
+
+      - name: Run aether-catalog sync & verify
+        env:
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+        run: |
+          MODE="${{ github.event.inputs.mode || 'auto' }}"
+          MAX_MOVIES="${{ github.event.inputs.max_movies || '10000' }}"
+          MAX_TV="${{ github.event.inputs.max_tv || '5000' }}"
+          MIN_VOTES="${{ github.event.inputs.min_votes || '15' }}"
+          go run ./cmd/aether-catalog sync \
+            --out ./out \
+            --mode "$MODE" \
+            --max-movies "$MAX_MOVIES" \
+            --max-tv "$MAX_TV" \
+            --min-votes "$MIN_VOTES"
+          go run ./cmd/aether-catalog verify --out ./out
+          ls -lh ./out
+
+      - name: Publish rolling catalog-live release (zst first, index.json second)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! gh release view catalog-live >/dev/null 2>&1; then
+            gh release create catalog-live \
+              --title "AETHER Live Catalog" \
+              --notes "Rolling multi-frame Zstd catalog and 768-D embeddinggemma-300m halfvec embeddings for AETHER. Updated daily."
+          fi
+          # Upload aether-catalog.zst FIRST so byte offsets in index.json are always valid.
+          gh release upload catalog-live ./out/aether-catalog.zst --clobber
+          gh release upload catalog-live ./out/index.json ./out/shelves.json --clobber

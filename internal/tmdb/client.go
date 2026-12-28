@@ -1,0 +1,491 @@
+package tmdb
+
+import (
+	"bufio"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/divyam234/aether-catalog/internal/format"
+)
+
+type Client struct {
+	APIKey     string
+	BaseURL    string
+	ExportBase string
+	HTTPClient *http.Client
+}
+
+func NewClient(apiKey string) *Client {
+	return &Client{
+		APIKey:     strings.TrimSpace(apiKey),
+		BaseURL:    "https://api.themoviedb.org/3",
+		ExportBase: "https://files.tmdb.org/p/exports",
+		HTTPClient: &http.Client{Timeout: 30 * time.Second},
+	}
+}
+
+func (c *Client) applyAuth(req *http.Request) {
+	if len(c.APIKey) > 60 || strings.HasPrefix(c.APIKey, "eyJ") {
+		req.Header.Set("Authorization", "Bearer "+c.APIKey)
+		return
+	}
+	q := req.URL.Query()
+	q.Set("api_key", c.APIKey)
+	req.URL.RawQuery = q.Encode()
+}
+
+func (c *Client) doJSON(ctx context.Context, path string, query url.Values, out any) error {
+	if c.APIKey == "" {
+		return fmt.Errorf("TMDB_API_KEY is required")
+	}
+	u := c.BaseURL + path
+	if len(query) > 0 {
+		u += "?" + query.Encode()
+	}
+
+	var lastErr error
+	for attempt := 0; attempt < 4; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return err
+		}
+		c.applyAuth(req)
+		req.Header.Set("Accept", "application/json")
+
+		resp, err := c.HTTPClient.Do(req)
+		if err != nil {
+			lastErr = err
+			time.Sleep(time.Duration(attempt+1) * 500 * time.Millisecond)
+			continue
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+
+		if resp.StatusCode == http.StatusTooManyRequests {
+			wait := 2 * time.Second
+			if ra := resp.Header.Get("Retry-After"); ra != "" {
+				if secs, err := strconv.Atoi(ra); err == nil && secs > 0 {
+					wait = time.Duration(secs) * time.Second
+				}
+			}
+			time.Sleep(wait)
+			lastErr = fmt.Errorf("tmdb 429 rate limited on %s", path)
+			continue
+		}
+		if resp.StatusCode >= 500 {
+			lastErr = fmt.Errorf("tmdb %d on %s", resp.StatusCode, path)
+			time.Sleep(time.Duration(attempt+1) * time.Second)
+			continue
+		}
+		if resp.StatusCode == http.StatusNotFound {
+			return ErrNotFound
+		}
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("tmdb status %d on %s: %s", resp.StatusCode, path, string(body))
+		}
+		return json.Unmarshal(body, out)
+	}
+	return lastErr
+}
+
+var ErrNotFound = fmt.Errorf("tmdb item not found")
+
+type exportEntry struct {
+	ID         int     `json:"id"`
+	Adult      bool    `json:"adult"`
+	Popularity float64 `json:"popularity"`
+}
+
+// DownloadDailyIDExport downloads TMDB's official daily ID export for "movie" or "series",
+// filters out adult entries, sorts by popularity DESC, and returns the top limit IDs.
+func (c *Client) DownloadDailyIDExport(ctx context.Context, kind string, refDate time.Time, limit int) ([]int, error) {
+	prefix := "movie_ids"
+	if kind == "series" {
+		prefix = "tv_series_ids"
+	}
+
+	var resp *http.Response
+	var lastErr error
+	for back := 0; back < 4; back++ {
+		d := refDate.UTC().AddDate(0, 0, -back)
+		fileName := fmt.Sprintf("%s_%02d_%02d_%04d.json.gz", prefix, d.Month(), d.Day(), d.Year())
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.ExportBase+"/"+fileName, nil)
+		if err != nil {
+			return nil, err
+		}
+		r, err := c.HTTPClient.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if r.StatusCode == http.StatusOK {
+			resp = r
+			break
+		}
+		r.Body.Close()
+		lastErr = fmt.Errorf("export %s returned %d", fileName, r.StatusCode)
+	}
+	if resp == nil {
+		return nil, lastErr
+	}
+	defer resp.Body.Close()
+
+	gz, err := gzip.NewReader(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("gzip reader: %w", err)
+	}
+	defer gz.Close()
+
+	var entries []exportEntry
+	sc := bufio.NewScanner(gz)
+	sc.Buffer(make([]byte, 64*1024), 2*1024*1024)
+	for sc.Scan() {
+		var e exportEntry
+		if err := json.Unmarshal(sc.Bytes(), &e); err != nil {
+			continue
+		}
+		if e.Adult || e.ID <= 0 {
+			continue
+		}
+		entries = append(entries, e)
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Popularity > entries[j].Popularity
+	})
+	if limit > 0 && len(entries) > limit {
+		entries = entries[:limit]
+	}
+	ids := make([]int, len(entries))
+	for i, e := range entries {
+		ids[i] = e.ID
+	}
+	return ids, nil
+}
+
+// FetchChangedIDs returns TMDB IDs changed between startDate and endDate (YYYY-MM-DD).
+func (c *Client) FetchChangedIDs(ctx context.Context, kind, startDate, endDate string, maxPages int) ([]int, error) {
+	path := "/movie/changes"
+	if kind == "series" {
+		path = "/tv/changes"
+	}
+	if maxPages <= 0 {
+		maxPages = 10
+	}
+	seen := make(map[int]bool)
+	var out []int
+	for page := 1; page <= maxPages; page++ {
+		q := url.Values{
+			"start_date": {startDate},
+			"end_date":   {endDate},
+			"page":       {strconv.Itoa(page)},
+		}
+		var res struct {
+			Results []struct {
+				ID    int   `json:"id"`
+				Adult *bool `json:"adult"`
+			} `json:"results"`
+			TotalPages int `json:"total_pages"`
+		}
+		if err := c.doJSON(ctx, path, q, &res); err != nil {
+			return out, err
+		}
+		for _, item := range res.Results {
+			if item.ID <= 0 || (item.Adult != nil && *item.Adult) {
+				continue
+			}
+			if !seen[item.ID] {
+				seen[item.ID] = true
+				out = append(out, item.ID)
+			}
+		}
+		if page >= res.TotalPages || len(res.Results) == 0 {
+			break
+		}
+	}
+	return out, nil
+}
+
+// FetchItem fetches enriched movie/TV metadata + credits + external IDs.
+func (c *Client) FetchItem(ctx context.Context, kind string, tmdbID int) (format.CatalogItem, error) {
+	if kind == "series" {
+		return c.fetchTV(ctx, tmdbID)
+	}
+	return c.fetchMovie(ctx, tmdbID)
+}
+
+func (c *Client) fetchMovie(ctx context.Context, id int) (format.CatalogItem, error) {
+	var d struct {
+		ID            int     `json:"id"`
+		Title         string  `json:"title"`
+		OriginalTitle string  `json:"original_title"`
+		Overview      string  `json:"overview"`
+		Tagline       string  `json:"tagline"`
+		ReleaseDate   string  `json:"release_date"`
+		PosterPath    string  `json:"poster_path"`
+		BackdropPath  string  `json:"backdrop_path"`
+		VoteAverage   float64 `json:"vote_average"`
+		VoteCount     int32   `json:"vote_count"`
+		Adult         bool    `json:"adult"`
+		Genres        []struct {
+			Name string `json:"name"`
+		} `json:"genres"`
+		ProductionCompanies []struct {
+			Name string `json:"name"`
+		} `json:"production_companies"`
+		ExternalIDs struct {
+			IMDBID string `json:"imdb_id"`
+		} `json:"external_ids"`
+		Credits struct {
+			Cast []struct {
+				Name string `json:"name"`
+			} `json:"cast"`
+			Crew []struct {
+				Name string `json:"name"`
+				Job  string `json:"job"`
+			} `json:"crew"`
+		} `json:"credits"`
+	}
+	q := url.Values{"append_to_response": {"credits,external_ids"}}
+	if err := c.doJSON(ctx, fmt.Sprintf("/movie/%d", id), q, &d); err != nil {
+		return format.CatalogItem{}, err
+	}
+	if d.Adult || strings.TrimSpace(d.Title) == "" {
+		return format.CatalogItem{}, ErrNotFound
+	}
+	var directors []string
+	for _, cr := range d.Credits.Crew {
+		if cr.Job == "Director" && cr.Name != "" {
+			directors = append(directors, cr.Name)
+			if len(directors) >= 3 {
+				break
+			}
+		}
+	}
+	var cast []string
+	for _, ca := range d.Credits.Cast {
+		if ca.Name != "" {
+			cast = append(cast, ca.Name)
+			if len(cast) >= 6 {
+				break
+			}
+		}
+	}
+	genres := make([]string, 0, len(d.Genres))
+	for _, g := range d.Genres {
+		if g.Name != "" {
+			genres = append(genres, g.Name)
+		}
+	}
+	studios := make([]string, 0, 3)
+	for _, s := range d.ProductionCompanies {
+		if s.Name != "" {
+			studios = append(studios, s.Name)
+			if len(studios) >= 3 {
+				break
+			}
+		}
+	}
+	ext := map[string]string{"tmdb": strconv.Itoa(d.ID)}
+	if d.ExternalIDs.IMDBID != "" {
+		ext["imdb"] = d.ExternalIDs.IMDBID
+	}
+	return format.CatalogItem{
+		ID:            fmt.Sprintf("tmdb:movie:%d", d.ID),
+		Kind:          "movie",
+		Title:         d.Title,
+		OriginalTitle: d.OriginalTitle,
+		Overview:      d.Overview,
+		Tagline:       d.Tagline,
+		Year:          parseYear(d.ReleaseDate),
+		Genres:        genres,
+		Studios:       studios,
+		Directors:     directors,
+		Cast:          cast,
+		Poster:        d.PosterPath,
+		Backdrop:      d.BackdropPath,
+		ExternalIDs:   ext,
+		Rating:        d.VoteAverage,
+		Votes:         d.VoteCount,
+	}, nil
+}
+
+func (c *Client) fetchTV(ctx context.Context, id int) (format.CatalogItem, error) {
+	var d struct {
+		ID           int     `json:"id"`
+		Name         string  `json:"name"`
+		OriginalName string  `json:"original_name"`
+		Overview     string  `json:"overview"`
+		Tagline      string  `json:"tagline"`
+		FirstAirDate string  `json:"first_air_date"`
+		PosterPath   string  `json:"poster_path"`
+		BackdropPath string  `json:"backdrop_path"`
+		VoteAverage  float64 `json:"vote_average"`
+		VoteCount    int32   `json:"vote_count"`
+		Adult        bool    `json:"adult"`
+		Genres       []struct {
+			Name string `json:"name"`
+		} `json:"genres"`
+		Networks []struct {
+			Name string `json:"name"`
+		} `json:"networks"`
+		CreatedBy []struct {
+			Name string `json:"name"`
+		} `json:"created_by"`
+		ExternalIDs struct {
+			IMDBID string `json:"imdb_id"`
+			TVDBID int    `json:"tvdb_id"`
+		} `json:"external_ids"`
+		Credits struct {
+			Cast []struct {
+				Name string `json:"name"`
+			} `json:"cast"`
+		} `json:"credits"`
+	}
+	q := url.Values{"append_to_response": {"credits,external_ids"}}
+	if err := c.doJSON(ctx, fmt.Sprintf("/tv/%d", id), q, &d); err != nil {
+		return format.CatalogItem{}, err
+	}
+	if d.Adult || strings.TrimSpace(d.Name) == "" {
+		return format.CatalogItem{}, ErrNotFound
+	}
+	var directors []string
+	for _, cb := range d.CreatedBy {
+		if cb.Name != "" {
+			directors = append(directors, cb.Name)
+			if len(directors) >= 3 {
+				break
+			}
+		}
+	}
+	var cast []string
+	for _, ca := range d.Credits.Cast {
+		if ca.Name != "" {
+			cast = append(cast, ca.Name)
+			if len(cast) >= 6 {
+				break
+			}
+		}
+	}
+	genres := make([]string, 0, len(d.Genres))
+	for _, g := range d.Genres {
+		if g.Name != "" {
+			genres = append(genres, g.Name)
+		}
+	}
+	studios := make([]string, 0, 3)
+	for _, n := range d.Networks {
+		if n.Name != "" {
+			studios = append(studios, n.Name)
+			if len(studios) >= 3 {
+				break
+			}
+		}
+	}
+	ext := map[string]string{"tmdb": strconv.Itoa(d.ID)}
+	if d.ExternalIDs.IMDBID != "" {
+		ext["imdb"] = d.ExternalIDs.IMDBID
+	}
+	if d.ExternalIDs.TVDBID > 0 {
+		ext["tvdb"] = strconv.Itoa(d.ExternalIDs.TVDBID)
+	}
+	return format.CatalogItem{
+		ID:            fmt.Sprintf("tmdb:series:%d", d.ID),
+		Kind:          "series",
+		Title:         d.Name,
+		OriginalTitle: d.OriginalName,
+		Overview:      d.Overview,
+		Tagline:       d.Tagline,
+		Year:          parseYear(d.FirstAirDate),
+		Genres:        genres,
+		Studios:       studios,
+		Directors:     directors,
+		Cast:          cast,
+		Poster:        d.PosterPath,
+		Backdrop:      d.BackdropPath,
+		ExternalIDs:   ext,
+		Rating:        d.VoteAverage,
+		Votes:         d.VoteCount,
+	}, nil
+}
+
+// FetchShelves retrieves weekly trending movies/series and upcoming releases for shelves.json.
+func (c *Client) FetchShelves(ctx context.Context) (*format.Shelves, []int, []int, error) {
+	out := &format.Shelves{
+		Version:   format.FormatVersion,
+		UpdatedAt: time.Now().UTC(),
+		Shelves:   make(map[string][]string),
+	}
+
+	type listResp struct {
+		Results []struct {
+			ID           int    `json:"id"`
+			Title        string `json:"title"`
+			Name         string `json:"name"`
+			ReleaseDate  string `json:"release_date"`
+			FirstAirDate string `json:"first_air_date"`
+			PosterPath   string `json:"poster_path"`
+		} `json:"results"`
+	}
+
+	var movieIDs, tvIDs []int
+
+	var trMovies listResp
+	if err := c.doJSON(ctx, "/trending/movie/week", nil, &trMovies); err != nil {
+		return nil, nil, nil, err
+	}
+	for _, r := range trMovies.Results {
+		out.Shelves["trending:movie"] = append(out.Shelves["trending:movie"], fmt.Sprintf("tmdb:movie:%d", r.ID))
+		movieIDs = append(movieIDs, r.ID)
+	}
+
+	var trTV listResp
+	if err := c.doJSON(ctx, "/trending/tv/week", nil, &trTV); err != nil {
+		return nil, nil, nil, err
+	}
+	for _, r := range trTV.Results {
+		out.Shelves["trending:series"] = append(out.Shelves["trending:series"], fmt.Sprintf("tmdb:series:%d", r.ID))
+		tvIDs = append(tvIDs, r.ID)
+	}
+
+	var upcoming listResp
+	if err := c.doJSON(ctx, "/movie/upcoming", nil, &upcoming); err == nil {
+		for _, r := range upcoming.Results {
+			if r.ReleaseDate != "" {
+				out.Calendar = append(out.Calendar, format.CalendarSlot{
+					ID:          fmt.Sprintf("tmdb:movie:%d", r.ID),
+					Kind:        "movie",
+					Title:       r.Title,
+					ReleaseDate: r.ReleaseDate,
+					Poster:      r.PosterPath,
+				})
+				movieIDs = append(movieIDs, r.ID)
+			}
+		}
+	}
+
+	return out, movieIDs, tvIDs, nil
+}
+
+func parseYear(dateStr string) int32 {
+	if len(dateStr) < 4 {
+		return 0
+	}
+	y, err := strconv.Atoi(dateStr[:4])
+	if err != nil {
+		return 0
+	}
+	return int32(y)
+}
