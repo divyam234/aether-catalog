@@ -29,14 +29,24 @@ const (
 
 // Index is published as index.json alongside aether-catalog.zst.
 type Index struct {
-	Version    int         `json:"v"`
-	Epoch      string      `json:"epoch"`
-	Model      string      `json:"model"`
-	Dimensions int         `json:"dims"`
-	Asset      string      `json:"asset"`
-	TotalBytes int64       `json:"total_bytes"`
-	UpdatedAt  time.Time   `json:"updated_at"`
-	Frames     []FrameMeta `json:"frames"`
+	Version    int             `json:"v"`
+	Epoch      string          `json:"epoch"`
+	Model      string          `json:"model"`
+	Dimensions int             `json:"dims"`
+	Asset      string          `json:"asset"`
+	TotalBytes int64           `json:"total_bytes"`
+	UpdatedAt  time.Time       `json:"updated_at"`
+	Frames     []FrameMeta     `json:"frames"`
+	Bootstrap  *BootstrapState `json:"bootstrap,omitempty"`
+}
+
+// BootstrapState tracks resumable chunked bootstrap progress across CI runs.
+type BootstrapState struct {
+	MovieCursor int  `json:"movie_cursor"`
+	TVCursor    int  `json:"tv_cursor"`
+	MaxMovies   int  `json:"max_movies"`
+	MaxTV       int  `json:"max_tv"`
+	Complete    bool `json:"complete"`
 }
 
 // FrameMeta describes one independent Zstd frame inside aether-catalog.zst.

@@ -11,17 +11,25 @@ on:
         required: false
         default: "auto"
       max_movies:
-        description: "Max movies for bootstrap/compact"
+        description: "Target movies for bootstrap (99.9% watchable tier = 100000)"
+        required: false
+        default: "100000"
+      max_tv:
+        description: "Target TV shows for bootstrap (99.9% watchable tier = 30000)"
+        required: false
+        default: "30000"
+      chunk_movies:
+        description: "Movies scanned per bootstrap run (0 = all remaining)"
         required: false
         default: "10000"
-      max_tv:
-        description: "Max TV shows for bootstrap/compact"
+      chunk_tv:
+        description: "TV shows scanned per bootstrap run (0 = all remaining)"
         required: false
-        default: "5000"
+        default: "3000"
       min_votes:
         description: "Minimum TMDB vote_count"
         required: false
-        default: "15"
+        default: "5"
 
 permissions:
   contents: write
@@ -29,7 +37,7 @@ permissions:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
 
@@ -39,6 +47,7 @@ jobs:
           cache: true
 
       - name: Cache llama.cpp & embeddinggemma-300m
+        if: github.event.inputs.mode != 'compact'
         id: llama-cache
         uses: actions/cache@v4
         with:
@@ -47,7 +56,7 @@ jobs:
           key: llama-embeddinggemma-v1
 
       - name: Install llama-server & embeddinggemma-300M-Q8_0.gguf
-        if: steps.llama-cache.outputs.cache-hit != 'true'
+        if: github.event.inputs.mode != 'compact' && steps.llama-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p ~/.cache/aether-llama/bin ~/.cache/aether-llama/models
           LLAMA_URL=$(curl -fsSL https://api.github.com/repos/ggml-org/llama.cpp/releases/latest \
@@ -66,6 +75,7 @@ jobs:
             -o ~/.cache/aether-llama/models/embeddinggemma-300M-Q8_0.gguf
 
       - name: Start local llama-server (embeddinggemma-300m)
+        if: github.event.inputs.mode != 'compact'
         run: |
           SERVER_BIN=$(find ~/.cache/aether-llama/bin -name llama-server -type f | head -n1)
           LIB_DIR=$(dirname "$SERVER_BIN")
@@ -104,15 +114,21 @@ jobs:
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
         run: |
           MODE="${{ github.event.inputs.mode || 'auto' }}"
-          MAX_MOVIES="${{ github.event.inputs.max_movies || '10000' }}"
-          MAX_TV="${{ github.event.inputs.max_tv || '5000' }}"
-          MIN_VOTES="${{ github.event.inputs.min_votes || '15' }}"
+          MAX_MOVIES="${{ github.event.inputs.max_movies || '100000' }}"
+          MAX_TV="${{ github.event.inputs.max_tv || '30000' }}"
+          CHUNK_MOVIES="${{ github.event.inputs.chunk_movies || '10000' }}"
+          CHUNK_TV="${{ github.event.inputs.chunk_tv || '3000' }}"
+          MIN_VOTES="${{ github.event.inputs.min_votes || '5' }}"
           go run ./cmd/aether-catalog sync \
             --out ./out \
             --mode "$MODE" \
             --max-movies "$MAX_MOVIES" \
             --max-tv "$MAX_TV" \
-            --min-votes "$MIN_VOTES"
+            --chunk-movies "$CHUNK_MOVIES" \
+            --chunk-tv "$CHUNK_TV" \
+            --min-votes "$MIN_VOTES" \
+            --require-overview-poster=true \
+            --workers 20
           go run ./cmd/aether-catalog verify --out ./out
           ls -lh ./out
 
@@ -127,4 +143,8 @@ jobs:
           fi
           # Upload aether-catalog.zst FIRST so byte offsets in index.json are always valid.
           gh release upload catalog-live ./out/aether-catalog.zst --clobber
-          gh release upload catalog-live ./out/index.json ./out/shelves.json --clobber
+          if [[ -f ./out/shelves.json ]]; then
+            gh release upload catalog-live ./out/index.json ./out/shelves.json --clobber
+          else
+            gh release upload catalog-live ./out/index.json --clobber
+          fi
