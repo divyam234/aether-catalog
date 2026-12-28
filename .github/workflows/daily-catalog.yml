@@ -2,8 +2,8 @@ name: Daily AETHER Catalog Sync
 
 on:
   schedule:
-    # Runs daily at 08:30 UTC (right after TMDB's 08:00 UTC daily ID export).
-    - cron: "30 8 * * *"
+    # Runs every 12h at 08:30 and 20:30 UTC (08:30 follows TMDB's 08:00 UTC daily ID export).
+    - cron: "30 8,20 * * *"
   workflow_dispatch:
     inputs:
       mode:
